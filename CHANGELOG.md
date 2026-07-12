@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.0 — 2026-07-12
+
+- `.github/instructions/*.instructions.md` now materialize as **native Claude Code rules** under
+  `.claude/rules/` — `applyTo` globs translate to `paths:` frontmatter, so Claude Code lazy-loads
+  each rule exactly when touching matching files (same semantics Copilot gives `applyTo`).
+  Previously instructions were only injected into session context.
+- Nested directories under `.github/instructions/` are mirrored into `.claude/rules/` and pruned
+  when stale; `clean` covers rules.
+- Session context now lists the bridged rules (source → rule → globs) instead of inlining bodies,
+  with a MUST-read fallback on the very first sync (rules created mid-startup only auto-load from
+  the next session on).
+- Removed `--inline-limit` / `CLAUPILOT_INLINE_LIMIT` (obsolete — rule bodies are never inlined).
+
 ## 0.1.0 — 2026-07-11
 
 Initial release.

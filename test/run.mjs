@@ -134,20 +134,59 @@ test('hook mode emits SessionStart additionalContext JSON', () => {
   assert.match(ctx, /Package manager is pnpm/);              // copilot-instructions inlined
   assert.match(ctx, /pnpm test/);                            // AGENTS.md inlined
   assert.match(ctx, /applies to: `\*\*\/\*\.ts, \*\*\/\*\.tsx`/); // applyTo surfaced (normalized)
-  assert.match(ctx, /Use strict mode\./);                    // small instructions inlined
+  assert.match(ctx, /\.claude\/rules\/typescript\.md/);      // bridged rule listed
+  assert.doesNotMatch(ctx, /Use strict mode\./);             // rule body lives in the rule, not context
+  assert.match(ctx, /MUST\s+Read the corresponding source/); // first-sync fallback while rules not loaded
   assert.match(ctx, /pdf-tools/);                            // bridged skill listed
   assert.match(ctx, /\/review/);                             // bridged command listed
 });
 
-test('large instructions file becomes a MUST-read pointer, not inlined', () => {
+test('instructions become path-scoped rules under .claude/rules', () => {
   const p = mkProject();
-  const big = '---\ndescription: "Big rules"\napplyTo: "src/**"\n---\n' + 'rule line\n'.repeat(400);
-  fs.writeFileSync(path.join(p, '.github', 'instructions', 'big.instructions.md'), big);
-  const r = run(['sync', '--hook'], { stdin: JSON.stringify({ cwd: p }) });
+  run(['sync', '--project', p]);
+  const rule = read(p, '.claude', 'rules', 'typescript.md');
+  assert.match(rule, /^---\npaths:\n  - "\*\*\/\*\.ts"\n  - "\*\*\/\*\.tsx"\n---\n/);
+  assert.match(rule, /claupilot:managed source="\.github\/instructions\/typescript\.instructions\.md"/);
+  assert.match(rule, /> TypeScript conventions/);
+  assert.match(rule, /Use strict mode\./);
+});
+
+test('applyTo "**" (or missing) produces an unconditional rule without paths', () => {
+  const p = mkProject();
+  fs.writeFileSync(path.join(p, '.github', 'instructions', 'always.instructions.md'), [
+    '---',
+    'applyTo: "**"',
+    '---',
+    'Always follow the team glossary.',
+    '',
+  ].join('\n'));
+  run(['sync', '--project', p]);
+  const rule = read(p, '.claude', 'rules', 'always.md');
+  assert.doesNotMatch(rule, /paths:/);
+  assert.match(rule, /^<!-- claupilot:managed/);
+  assert.match(rule, /team glossary/);
+});
+
+test('nested instruction dirs are mirrored and pruned when stale', () => {
+  const p = mkProject();
+  const sub = path.join(p, '.github', 'instructions', 'backend');
+  fs.mkdirSync(sub, { recursive: true });
+  fs.writeFileSync(path.join(sub, 'api.instructions.md'),
+    '---\napplyTo: "src/api/**"\n---\nValidate all inputs.\n');
+  run(['sync', '--project', p]);
+  assert.match(read(p, '.claude', 'rules', 'backend', 'api.md'), /Validate all inputs\./);
+  fs.rmSync(sub, { recursive: true });
+  run(['sync', '--project', p]);
+  assert.ok(!exists(p, '.claude', 'rules', 'backend'), 'empty rule subdir should be pruned');
+});
+
+test('second sync context drops the first-sync MUST-read fallback', () => {
+  const p = mkProject();
+  run(['sync', '--project', p]);
+  const r = run(['sync', '--hook'], { stdin: JSON.stringify({ cwd: p, source: 'startup' }) });
   const ctx = JSON.parse(r.stdout).hookSpecificOutput.additionalContext;
-  assert.match(ctx, /MUST Read `\.github\/instructions\/big\.instructions\.md`/);
-  const inlinedCount = (ctx.match(/rule line/g) || []).length;
-  assert.equal(inlinedCount, 0, 'big file should not be inlined');
+  assert.match(ctx, /\.claude\/rules\/typescript\.md/);
+  assert.doesNotMatch(ctx, /MUST\s+Read the corresponding source/);
 });
 
 test('second sync is a no-op (idempotent)', () => {
@@ -198,6 +237,7 @@ test('clean removes everything claupilot created', () => {
   run(['clean', '--project', p]);
   assert.ok(!exists(p, '.claude', 'agents', 'db-expert.md'));
   assert.ok(!exists(p, '.claude', 'commands', 'review.md'));
+  assert.ok(!exists(p, '.claude', 'rules', 'typescript.md'));
   assert.ok(!exists(p, '.claude', 'skills', 'pdf-tools'));
   if (HAS_GIT) assert.doesNotMatch(read(p, '.git', 'info', 'exclude'), />>> claupilot/);
 });

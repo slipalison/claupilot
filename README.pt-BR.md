@@ -27,7 +27,7 @@ O **claupilot** resolve os dois. Ele faz a ponte da estrutura do Copilot para o 
 |---|---|---|
 | `.github/copilot-instructions.md` | Contexto da sessão | Injetado por hook SessionStart, como se fosse `CLAUDE.md` |
 | `AGENTS.md` | Contexto da sessão | Injetado (o Copilot CLI lê os dois — o claupilot também) |
-| `.github/instructions/*.instructions.md` | Contexto da sessão | Inline quando pequeno; arquivos grandes viram ponteiros **MUST-read**; globs `applyTo` são expostos |
+| `.github/instructions/*.instructions.md` | `.claude/rules/*.md` (rules com escopo por path) | Gerado — globs `applyTo` viram `paths:`, carregadas sob demanda pelo Claude Code |
 | `.github/prompts/*.prompt.md` | `.claude/commands/*.md` → `/nome` | Gerado com tradução de frontmatter e variáveis |
 | `.github/agents/*.md`, `*.agent.md` | `.claude/agents/*.md` (subagents) | Gerado com mapeamento de tools/modelo |
 | `.github/skills/*/SKILL.md`, `.agents/skills/` | `.claude/skills/*` | **Linkado** (junction/symlink) — mesmo padrão aberto [Agent Skills](https://agentskills.io), zero conversão |
@@ -90,14 +90,16 @@ Hook SessionStart ──► node claupilot.mjs sync --hook
      │
      ├─ descobre  .github/{copilot-instructions.md, instructions/, prompts/, agents/, skills/}, AGENTS.md, .agents/skills/
      ├─ traduz    frontmatter, tools, modelos, variáveis ${input:*}
-     ├─ sincroniza .claude/{agents,commands,skills}     (gerenciado por marcadores, idempotente)
-     ├─ exclui    .git/info/exclude                     (bloco "/.claude/" gerenciado)
-     └─ injeta    instruções como additionalContext     (visível pro Claude imediatamente)
+     ├─ sincroniza .claude/{agents,commands,rules,skills}  (gerenciado por marcadores, idempotente)
+     ├─ exclui    .git/info/exclude                        (bloco "/.claude/" gerenciado)
+     └─ injeta    instruções de repositório como additionalContext
 ```
 
-- **Instructions** são injetadas como contexto — arquivos pequenos vão inline; grandes viram
-  ponteiros explícitos *"MUST Read `<path>` antes de editar arquivos que casem com `<glob>`"*,
-  espelhando o attach preguiçoso do `applyTo` no Copilot.
+- **Instruction files** viram **rules** nativas do Claude Code (`.claude/rules/*.md`): os globs de
+  `applyTo` são traduzidos pro frontmatter `paths:`, então o Claude Code carrega cada rule apenas
+  quando toca arquivos que casam — exatamente a semântica do `applyTo` no Copilot. `applyTo: "**"`
+  (ou ausente) vira rule incondicional; subdiretórios de instructions são espelhados. Arquivos de
+  repositório inteiro (`copilot-instructions.md`, `AGENTS.md`) são injetados como contexto da sessão.
 - **Skills não precisam de tradução** — Agent Skills é um padrão aberto compartilhado por Copilot e
   Claude. O claupilot linka `.claude/skills/<nome>` → `.github/skills/<nome>` (junction no Windows —
   sem admin — symlink no Linux/macOS, cópia como fallback ou com `--no-links`). Edições na fonte
@@ -154,9 +156,10 @@ subagent bridgeado de mesmo nome.
 
 ## Bom saber
 
-- **Primeiro sync num repo**: skills/agents/commands materializados durante o início da sessão são
-  descobertos pelo Claude Code no *próximo* início (o contexto de instruções vale imediatamente).
-  Reinicie ou use `/clear` uma vez após o primeiro bridge de um repo.
+- **Primeiro sync num repo**: skills/agents/commands/rules materializados durante o início da sessão
+  são descobertos pelo Claude Code no *próximo* início (o contexto injetado cobre o intervalo com
+  ponteiros MUST-read, e instruções de repositório valem imediatamente). Reinicie ou use `/clear`
+  uma vez após o primeiro bridge de um repo.
 - **A direção inversa é nativa**: o GitHub Copilot CLI já lê `.claude/skills/`, `CLAUDE.md` e
   `.mcp.json`. O claupilot preenche a direção que falta — Claude Code lendo o layout do Copilot.
 - **Servidores MCP**: ambos leem `.mcp.json` na raiz do repo; config MCP não precisa de bridge.

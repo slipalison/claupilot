@@ -27,7 +27,7 @@ start, and keeps everything it creates invisible to git.
 |---|---|---|
 | `.github/copilot-instructions.md` | Session context | Injected by a SessionStart hook, as if it were `CLAUDE.md` |
 | `AGENTS.md` | Session context | Injected (Copilot CLI reads both — so does claupilot) |
-| `.github/instructions/*.instructions.md` | Session context | Inlined when small; large files become **MUST-read pointers**; `applyTo` globs are surfaced |
+| `.github/instructions/*.instructions.md` | `.claude/rules/*.md` (path-scoped rules) | Generated — `applyTo` globs become `paths:`, lazily loaded by Claude Code |
 | `.github/prompts/*.prompt.md` | `.claude/commands/*.md` → `/name` | Generated with frontmatter + variable translation |
 | `.github/agents/*.md`, `*.agent.md` | `.claude/agents/*.md` (subagents) | Generated with tool/model mapping |
 | `.github/skills/*/SKILL.md`, `.agents/skills/` | `.claude/skills/*` | **Linked** (junction/symlink) — same open [Agent Skills](https://agentskills.io) standard, zero conversion |
@@ -90,14 +90,16 @@ SessionStart hook ──► node claupilot.mjs sync --hook
      │
      ├─ discover  .github/{copilot-instructions.md, instructions/, prompts/, agents/, skills/}, AGENTS.md, .agents/skills/
      ├─ translate frontmatter, tools, models, ${input:*} variables
-     ├─ sync      .claude/{agents,commands,skills}   (marker-managed, idempotent)
-     ├─ exclude   .git/info/exclude                  (adds a managed "/.claude/" block)
-     └─ inject    instructions as additionalContext  (visible to Claude immediately)
+     ├─ sync      .claude/{agents,commands,rules,skills}   (marker-managed, idempotent)
+     ├─ exclude   .git/info/exclude                        (adds a managed "/.claude/" block)
+     └─ inject    repo-wide instructions as additionalContext
 ```
 
-- **Instructions** are injected as session context — small instruction files are inlined; large ones
-  become explicit *"MUST Read `<path>` before editing files matching `<glob>`"* pointers, which
-  mirrors how Copilot lazily attaches `applyTo`-scoped instructions.
+- **Instruction files** become native Claude Code **rules** (`.claude/rules/*.md`): the `applyTo`
+  globs translate to `paths:` frontmatter, so Claude Code loads each rule only when it touches
+  matching files — the exact semantics Copilot gives `applyTo`. `applyTo: "**"` (or none) produces
+  an unconditional rule; nested instruction directories are mirrored. Repo-wide files
+  (`copilot-instructions.md`, `AGENTS.md`) are injected as session context.
 - **Skills need no translation** — Agent Skills is an open standard shared by Copilot and Claude.
   claupilot links `.claude/skills/<name>` → `.github/skills/<name>` (junction on Windows — no admin
   required — symlink on Linux/macOS, full copy as a fallback or with `--no-links`). Edits to the
@@ -154,9 +156,10 @@ bridged subagent of the same name.
 
 ## Good to know
 
-- **First sync in a repo**: skills/agents/commands materialized during session start are discovered
-  by Claude Code at the *next* session start (instructions context is available immediately).
-  Restart or `/clear` once after the very first bridge of a repo.
+- **First sync in a repo**: skills/agents/commands/rules materialized during session start are
+  discovered by Claude Code at the *next* session start (the injected context covers the gap with
+  MUST-read pointers, and repo-wide instructions are available immediately). Restart or `/clear`
+  once after the very first bridge of a repo.
 - **The reverse direction is native**: GitHub Copilot CLI already reads `.claude/skills/`, `CLAUDE.md`
   and `.mcp.json`. claupilot fills the missing direction — Claude Code reading Copilot's layout.
 - **MCP servers**: both tools read `.mcp.json` at the repo root, so MCP config needs no bridging.

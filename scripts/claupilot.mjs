@@ -6,8 +6,8 @@
  * Bridged sources (repo, committed)          → Claude Code destinations (local, untracked)
  *   .github/copilot-instructions.md          → injected as session context (SessionStart hook)
  *   AGENTS.md                                → injected as session context
- *   .github/instructions/*.instructions.md   → injected inline or as lazy-read pointers
- *   .github/prompts/*.prompt.md              → .claude/commands/*.md   (generated)
+ *   .github/instructions/*.instructions.md   → .claude/rules/*.md     (path-scoped rules, generated)
+ *   .github/prompts/*.prompt.md              → .claude/commands/*.md  (generated)
  *   .github/agents/*.md                      → .claude/agents/*.md    (generated)
  *   .github/skills/** and .agents/skills/**  → .claude/skills/*       (symlink/junction, copy fallback)
  *
@@ -22,7 +22,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import process from 'node:process';
 
-const TRANSLATOR_VERSION = '1';
+const TRANSLATOR_VERSION = '2';
 const MARKER_RE = /<!--\s*claupilot:managed\s+source="([^"]+)"\s+hash="([^"]+)"\s+v="([^"]+)"\s*-->/;
 const EXCLUDE_BEGIN = '# >>> claupilot (auto-managed local bridge for Claude Code — safe to delete) >>>';
 const EXCLUDE_END = '# <<< claupilot <<<';
@@ -311,6 +311,37 @@ function translatePrompt(root, srcPath) {
   return { name, fileName: `${name}.md`, content: out, hash, sourceRel };
 }
 
+// .github/instructions/*.instructions.md → .claude/rules/*.md
+// applyTo (comma-separated globs in one string) → paths (YAML list); "**" or no
+// applyTo means unconditional, which in Claude Code is a rule without paths
+function translateInstruction(root, srcPath, instrRoot) {
+  const raw = readText(srcPath);
+  const { attrs, body } = splitFrontmatter(raw);
+  const sourceRel = rel(root, srcPath);
+  const relFromInstr = path.relative(instrRoot, srcPath).split(path.sep).join('/');
+  const base = relFromInstr.replace(/\.instructions\.md$/i, '').replace(/\.md$/i, '');
+  const fileName = base.split('/').map(sanitizeName).join('/') + '.md';
+  const globs = asList(attrs.applyto).map((g) => g.trim()).filter(Boolean);
+  const scoped = globs.length > 0 && !globs.includes('**');
+
+  const fm = [];
+  if (scoped) {
+    fm.push('paths:');
+    for (const g of globs) fm.push(`  - ${yamlQuote(g)}`);
+  }
+
+  const hash = sha(raw, TRANSLATOR_VERSION);
+  const out = [
+    ...(fm.length ? ['---', ...fm, '---'] : []),
+    marker(sourceRel, hash),
+    ...(attrs.description ? [`> ${String(attrs.description).replace(/\r?\n/g, ' ').trim()}`] : []),
+    '',
+    body.trim(),
+    '',
+  ].join('\n');
+  return { name: base, fileName, content: out, hash, sourceRel, applyTo: globs.join(', ') || '**' };
+}
+
 // ---------------------------------------------------------------------------
 // discovery
 
@@ -386,12 +417,11 @@ function readMarker(p) {
   }
 }
 
-function syncGenerated(root, destDir, items, report, dryRun) {
+function syncGenerated(root, destDir, items, report, dryRun, recursive = false) {
   const managedNames = new Set(items.map((i) => i.fileName));
-  if (items.length && !dryRun) fs.mkdirSync(destDir, { recursive: true });
 
   for (const item of items) {
-    const dest = path.join(destDir, item.fileName);
+    const dest = path.join(destDir, ...item.fileName.split('/'));
     const mk = exists(dest) ? readMarker(dest) : null;
     if (exists(dest) && !mk) {
       report.skipped.push(`${rel(root, dest)} exists and is not managed by claupilot — left untouched`);
@@ -401,21 +431,39 @@ function syncGenerated(root, destDir, items, report, dryRun) {
       report.unchanged.push(rel(root, dest));
       continue;
     }
-    if (!dryRun) fs.writeFileSync(dest, item.content, 'utf8');
+    if (!dryRun) {
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, item.content, 'utf8');
+    }
     report[mk ? 'updated' : 'created'].push(rel(root, dest));
   }
 
   // orphans: managed files whose source disappeared
   if (isDir(destDir)) {
-    for (const f of listFiles(destDir, (n) => n.endsWith('.md'))) {
-      const base = path.basename(f);
-      if (managedNames.has(base)) continue;
-      const mk = readMarker(f);
+    const candidates = recursive
+      ? walkFiles(destDir).filter((f) => f.endsWith('.md')).map((f) => f.split(path.sep).join('/'))
+      : listFiles(destDir, (n) => n.endsWith('.md')).map((f) => path.basename(f));
+    for (const relName of candidates) {
+      if (managedNames.has(relName)) continue;
+      const abs = path.join(destDir, ...relName.split('/'));
+      const mk = readMarker(abs);
       if (mk && !exists(path.join(root, ...mk.source.split('/')))) {
-        if (!dryRun) fs.rmSync(f);
-        report.removed.push(rel(root, f));
+        if (!dryRun) {
+          fs.rmSync(abs);
+          pruneEmptyDirs(path.dirname(abs), destDir);
+        }
+        report.removed.push(rel(root, abs));
       }
     }
+  }
+}
+
+function pruneEmptyDirs(dir, stopAt) {
+  let d = path.resolve(dir);
+  const stop = path.resolve(stopAt);
+  while (d !== stop && d.startsWith(stop + path.sep) && isDir(d) && fs.readdirSync(d).length === 0) {
+    fs.rmdirSync(d);
+    d = path.dirname(d);
   }
 }
 
@@ -604,7 +652,6 @@ function removeExclude(root, report) {
 
 function buildContext(root, d, report, opts) {
   if (isEmptyDiscovery(d)) return '';
-  const inlineLimit = opts.inlineLimit;
   const bigLimit = opts.bigInlineLimit;
   const out = [];
 
@@ -643,20 +690,17 @@ function buildContext(root, d, report, opts) {
   if (d.instructions.length) {
     out.push('## Path-specific instructions (`.github/instructions/`)');
     out.push('');
-    out.push('Each instruction file below applies to files matching its glob. ' +
-      'For every file you create or modify, follow all matching instruction files.');
+    out.push('Bridged as native Claude Code rules under `.claude/rules/` — each is glob-scoped via ' +
+      '`paths` and loads automatically when you touch matching files:');
     out.push('');
-    for (const ins of d.instructions) {
-      const title = `### \`${ins.rel}\` — applies to: \`${ins.applyTo}\``;
-      out.push(title);
-      if (ins.description) out.push(`> ${ins.description}`);
-      out.push('');
-      if (ins.body.length <= inlineLimit) {
-        out.push(ins.body);
-      } else {
-        out.push(`Content not inlined (${ins.body.length} chars). ` +
-          `You MUST Read \`${ins.rel}\` before creating or editing any file matching \`${ins.applyTo}\`.`);
-      }
+    for (const r of report.rules) {
+      out.push(`- \`${r.sourceRel}\` → \`.claude/rules/${r.fileName}\` — applies to: \`${r.applyTo}\``);
+    }
+    out.push('');
+    if (report.created.some((c) => c.includes('.claude/rules/'))) {
+      out.push('Some of these rules were created just now and only auto-load starting from the next ' +
+        'session. Until then, before creating or editing any file matching a glob above, you MUST ' +
+        'Read the corresponding source file and follow it.');
       out.push('');
     }
   }
@@ -684,7 +728,7 @@ function buildContext(root, d, report, opts) {
 // sync / check / clean
 
 function newReport() {
-  return { created: [], updated: [], unchanged: [], removed: [], skipped: [], warnings: [], agentNames: [], commandNames: [] };
+  return { created: [], updated: [], unchanged: [], removed: [], skipped: [], warnings: [], agentNames: [], commandNames: [], rules: [] };
 }
 
 function runSync(root, opts) {
@@ -693,12 +737,16 @@ function runSync(root, opts) {
 
   const agentItems = d.agents.map((p) => translateAgent(root, p));
   const promptItems = d.prompts.map((p) => translatePrompt(root, p));
+  const instrRoot = path.join(root, '.github', 'instructions');
+  const ruleItems = d.instructions.map((i) => translateInstruction(root, i.path, instrRoot));
   report.agentNames = agentItems.map((a) => a.name);
   report.commandNames = promptItems.map((c) => c.name);
+  report.rules = ruleItems.map((r) => ({ sourceRel: r.sourceRel, fileName: r.fileName, applyTo: r.applyTo }));
 
   if (!isEmptyDiscovery(d)) {
     syncGenerated(root, path.join(root, '.claude', 'agents'), agentItems, report, opts.dryRun);
     syncGenerated(root, path.join(root, '.claude', 'commands'), promptItems, report, opts.dryRun);
+    syncGenerated(root, path.join(root, '.claude', 'rules'), ruleItems, report, opts.dryRun, true);
     syncSkills(root, d.skills, report, opts);
     ensureExclude(root, report, opts.dryRun);
   }
@@ -708,12 +756,15 @@ function runSync(root, opts) {
 
 function runClean(root) {
   const report = newReport();
-  for (const sub of ['agents', 'commands']) {
+  for (const sub of ['agents', 'commands', 'rules']) {
     const dir = path.join(root, '.claude', sub);
-    for (const f of listFiles(dir, (n) => n.endsWith('.md'))) {
-      if (readMarker(f)) {
-        fs.rmSync(f);
-        report.removed.push(rel(root, f));
+    if (!isDir(dir)) continue;
+    for (const f of walkFiles(dir).filter((x) => x.endsWith('.md'))) {
+      const abs = path.join(dir, f);
+      if (readMarker(abs)) {
+        fs.rmSync(abs);
+        report.removed.push(rel(root, abs));
+        pruneEmptyDirs(path.dirname(abs), dir);
       }
     }
     if (isDir(dir) && fs.readdirSync(dir).length === 0) fs.rmdirSync(dir);
@@ -740,7 +791,7 @@ function runClean(root) {
 // CLI
 
 function parseArgs(argv) {
-  const args = { cmd: 'sync', hook: false, dryRun: false, verbose: false, project: null, noLinks: false, inlineLimit: null };
+  const args = { cmd: 'sync', hook: false, dryRun: false, verbose: false, project: null, noLinks: false };
   const rest = [...argv];
   while (rest.length) {
     const a = rest.shift();
@@ -751,7 +802,6 @@ function parseArgs(argv) {
       case '--verbose': case '-v': args.verbose = true; break;
       case '--no-links': args.noLinks = true; break;
       case '--project': args.project = rest.shift(); break;
-      case '--inline-limit': args.inlineLimit = parseInt(rest.shift(), 10); break;
       case '--help': case '-h': args.cmd = 'help'; break;
       default:
         if (!a.startsWith('-') && !args.projectPositional) args.projectPositional = a;
@@ -792,6 +842,7 @@ Usage: claupilot [command] [options]
 Commands:
   sync       (default) bridge .github/{copilot-instructions.md,instructions,prompts,agents,skills}
              and AGENTS.md into the local, git-excluded .claude/ directory
+             (instructions become path-scoped rules under .claude/rules/)
   check      dry-run: show what sync would change
   clean      remove everything claupilot created (.claude entries + git exclude block)
   context    print the session context that would be injected (debugging)
@@ -801,14 +852,12 @@ Options:
                    {"hookSpecificOutput":{...,"additionalContext":"..."}} on stdout
   --project <dir>  project root (default: $CLAUDE_PROJECT_DIR, hook cwd, or cwd)
   --no-links       copy skills instead of symlinking/junctioning
-  --inline-limit N max chars for inlining an instructions file (default 1500)
   --verbose, -v    list every file touched
   --help, -h       this help
 
 Environment:
   CLAUPILOT_DISABLE=1        do nothing (hook becomes a no-op)
   CLAUPILOT_NO_LINKS=1       same as --no-links
-  CLAUPILOT_INLINE_LIMIT=N   same as --inline-limit
 `;
 
 async function main() {
@@ -824,7 +873,6 @@ async function main() {
   const opts = {
     dryRun: args.cmd === 'check' || (args.cmd === 'context' && !args.hook),
     noLinks: args.noLinks || process.env.CLAUPILOT_NO_LINKS === '1',
-    inlineLimit: args.inlineLimit || parseInt(process.env.CLAUPILOT_INLINE_LIMIT || '', 10) || 1500,
     bigInlineLimit: 16000,
   };
 

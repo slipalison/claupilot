@@ -1,7 +1,7 @@
 {
   "name": "claupilot",
   "description": "Use your repository's GitHub Copilot customization (.github/copilot-instructions.md, instructions, prompts, agents, skills, AGENTS.md) from Claude Code — nothing Claude-specific is ever committed to the repo.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": {
     "name": "slipalison"
   },
