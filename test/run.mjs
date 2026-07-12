@@ -1,0 +1,320 @@
+#!/usr/bin/env node
+// claupilot test suite — plain node, zero deps. Run: node test/run.mjs
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const SCRIPT = path.join(here, '..', 'scripts', 'claupilot.mjs');
+const FIXTURE = path.join(here, 'fixtures', 'basic');
+
+const HAS_GIT = spawnSync('git', ['--version'], { shell: false }).status === 0;
+
+function mkProject({ git = true } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claupilot-test-'));
+  fs.cpSync(FIXTURE, dir, { recursive: true });
+  if (git && HAS_GIT) {
+    const r = spawnSync('git', ['init', '-q'], { cwd: dir, shell: false });
+    assert.equal(r.status, 0, 'git init failed');
+  }
+  return dir;
+}
+
+function run(args, { cwd, stdin } = {}) {
+  const env = { ...process.env };
+  delete env.CLAUDE_PROJECT_DIR;
+  delete env.CLAUPILOT_DISABLE;
+  delete env.CLAUPILOT_NO_LINKS;
+  delete env.CLAUPILOT_INLINE_LIMIT;
+  const r = spawnSync(process.execPath, [SCRIPT, ...args], {
+    cwd: cwd || process.cwd(),
+    input: stdin,
+    encoding: 'utf8',
+    env,
+  });
+  return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+}
+
+const read = (...p) => fs.readFileSync(path.join(...p), 'utf8');
+const exists = (...p) => fs.existsSync(path.join(...p));
+
+let passed = 0;
+const failures = [];
+function test(name, fn) {
+  try {
+    fn();
+    passed++;
+    console.log(`  ok    ${name}`);
+  } catch (e) {
+    failures.push({ name, e });
+    console.log(`  FAIL  ${name}\n        ${String(e.message || e).split('\n').join('\n        ')}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+
+console.log('claupilot tests\n');
+
+test('sync generates agent with mapped tools, model and marker', () => {
+  const p = mkProject();
+  const r = run(['sync', '--project', p]);
+  assert.equal(r.status, 0, r.stderr);
+  const agent = read(p, '.claude', 'agents', 'db-expert.md');
+  assert.match(agent, /name: db-expert/);
+  assert.match(agent, /description: "Database migration and query optimization expert"/);
+  assert.match(agent, /tools: \[.*Bash.*\]/);
+  assert.match(agent, /Read/);
+  assert.match(agent, /Write/);
+  assert.match(agent, /model: sonnet/);
+  assert.match(agent, /claupilot:managed source="\.github\/agents\/db-expert\.md"/);
+  assert.match(agent, /You are a database expert/);
+});
+
+test('sync generates slash command with $ARGUMENTS and argument-hint', () => {
+  const p = mkProject();
+  run(['sync', '--project', p]);
+  const cmd = read(p, '.claude', 'commands', 'review.md');
+  assert.match(cmd, /description: "Review code for security issues"/);
+  assert.match(cmd, /argument-hint: "<target>"/);
+  assert.match(cmd, /Review \$ARGUMENTS for security issues\./);
+  assert.doesNotMatch(cmd, /\$\{input/);
+  assert.match(cmd, /claupilot:managed source="\.github\/prompts\/review\.prompt\.md"/);
+  // Copilot-only fields must not leak
+  assert.doesNotMatch(cmd, /^mode:/m);
+  assert.doesNotMatch(cmd, /^tools:/m);
+});
+
+test('multiple ${input:*} variables become $1..$N', () => {
+  const p = mkProject();
+  fs.writeFileSync(path.join(p, '.github', 'prompts', 'migrate.prompt.md'), [
+    '---',
+    'description: "Migrate a module"',
+    '---',
+    'Migrate ${input:module} from ${input:from} to ${input:to}. Repeat: module=${input:module}.',
+    '',
+  ].join('\n'));
+  run(['sync', '--project', p]);
+  const cmd = read(p, '.claude', 'commands', 'migrate.md');
+  assert.match(cmd, /Migrate \$1 from \$2 to \$3\. Repeat: module=\$1\./);
+  assert.match(cmd, /argument-hint: "<module> <from> <to>"/);
+});
+
+test('sync links skill directory (content readable through link/copy)', () => {
+  const p = mkProject();
+  run(['sync', '--project', p]);
+  const skillMd = read(p, '.claude', 'skills', 'pdf-tools', 'SKILL.md');
+  assert.match(skillMd, /Extract text and tables/);
+  assert.ok(exists(p, '.claude', 'skills', 'pdf-tools', 'scripts', 'extract.py'));
+});
+
+test('git exclude block added once, idempotently', function () {
+  if (!HAS_GIT) return; // environment without git: covered by non-git test
+  const p = mkProject();
+  run(['sync', '--project', p]);
+  run(['sync', '--project', p]);
+  const excl = read(p, '.git', 'info', 'exclude');
+  assert.equal(excl.split('>>> claupilot').length, 2, 'exclude block duplicated');
+  assert.match(excl, /^\/\.claude\/$/m);
+  // git must consider .claude untracked-and-ignored
+  const st = spawnSync('git', ['status', '--porcelain'], { cwd: p, encoding: 'utf8', shell: false });
+  assert.doesNotMatch(st.stdout, /\.claude/);
+});
+
+test('hook mode emits SessionStart additionalContext JSON', () => {
+  const p = mkProject();
+  const r = run(['sync', '--hook'], { stdin: JSON.stringify({ cwd: p, source: 'startup' }) });
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  const ctx = out.hookSpecificOutput.additionalContext;
+  assert.equal(out.hookSpecificOutput.hookEventName, 'SessionStart');
+  assert.match(ctx, /Package manager is pnpm/);              // copilot-instructions inlined
+  assert.match(ctx, /pnpm test/);                            // AGENTS.md inlined
+  assert.match(ctx, /applies to: `\*\*\/\*\.ts, \*\*\/\*\.tsx`/); // applyTo surfaced (normalized)
+  assert.match(ctx, /Use strict mode\./);                    // small instructions inlined
+  assert.match(ctx, /pdf-tools/);                            // bridged skill listed
+  assert.match(ctx, /\/review/);                             // bridged command listed
+});
+
+test('large instructions file becomes a MUST-read pointer, not inlined', () => {
+  const p = mkProject();
+  const big = '---\ndescription: "Big rules"\napplyTo: "src/**"\n---\n' + 'rule line\n'.repeat(400);
+  fs.writeFileSync(path.join(p, '.github', 'instructions', 'big.instructions.md'), big);
+  const r = run(['sync', '--hook'], { stdin: JSON.stringify({ cwd: p }) });
+  const ctx = JSON.parse(r.stdout).hookSpecificOutput.additionalContext;
+  assert.match(ctx, /MUST Read `\.github\/instructions\/big\.instructions\.md`/);
+  const inlinedCount = (ctx.match(/rule line/g) || []).length;
+  assert.equal(inlinedCount, 0, 'big file should not be inlined');
+});
+
+test('second sync is a no-op (idempotent)', () => {
+  const p = mkProject();
+  run(['sync', '--project', p]);
+  const before = read(p, '.claude', 'agents', 'db-expert.md');
+  const r = run(['sync', '--project', p, '--verbose']);
+  assert.match(r.stdout, /unchanged/);
+  assert.doesNotMatch(r.stdout, /created:/);
+  assert.equal(read(p, '.claude', 'agents', 'db-expert.md'), before);
+});
+
+test('source edit triggers regeneration', () => {
+  const p = mkProject();
+  run(['sync', '--project', p]);
+  const src = path.join(p, '.github', 'agents', 'db-expert.md');
+  fs.writeFileSync(src, read(src).replace('database expert', 'database wizard'));
+  const r = run(['sync', '--project', p, '--verbose']);
+  assert.match(r.stdout, /updated/);
+  assert.match(read(p, '.claude', 'agents', 'db-expert.md'), /database wizard/);
+});
+
+test('deleted source removes generated file and skill link (stale cleanup)', () => {
+  const p = mkProject();
+  run(['sync', '--project', p]);
+  fs.rmSync(path.join(p, '.github', 'agents', 'db-expert.md'));
+  fs.rmSync(path.join(p, '.github', 'skills', 'pdf-tools'), { recursive: true });
+  run(['sync', '--project', p]);
+  assert.ok(!exists(p, '.claude', 'agents', 'db-expert.md'), 'stale agent not removed');
+  assert.ok(!exists(p, '.claude', 'skills', 'pdf-tools'), 'stale skill not removed');
+});
+
+test('user files without claupilot marker are never touched', () => {
+  const p = mkProject();
+  fs.mkdirSync(path.join(p, '.claude', 'commands'), { recursive: true });
+  fs.writeFileSync(path.join(p, '.claude', 'commands', 'review.md'), 'MINE, HANDS OFF');
+  const r = run(['sync', '--project', p, '--verbose']);
+  assert.equal(read(p, '.claude', 'commands', 'review.md'), 'MINE, HANDS OFF');
+  assert.match(r.stdout, /skipped/);
+  // clean must not remove it either
+  run(['clean', '--project', p]);
+  assert.equal(read(p, '.claude', 'commands', 'review.md'), 'MINE, HANDS OFF');
+});
+
+test('clean removes everything claupilot created', () => {
+  const p = mkProject();
+  run(['sync', '--project', p]);
+  run(['clean', '--project', p]);
+  assert.ok(!exists(p, '.claude', 'agents', 'db-expert.md'));
+  assert.ok(!exists(p, '.claude', 'commands', 'review.md'));
+  assert.ok(!exists(p, '.claude', 'skills', 'pdf-tools'));
+  if (HAS_GIT) assert.doesNotMatch(read(p, '.git', 'info', 'exclude'), />>> claupilot/);
+});
+
+test('non-git project works (warning only)', () => {
+  const p = mkProject({ git: false });
+  const r = run(['sync', '--project', p, '--verbose']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /not a git repository/);
+  assert.ok(exists(p, '.claude', 'agents', 'db-expert.md'));
+});
+
+test('repo without any Copilot customization: hook emits nothing', () => {
+  const p = fs.mkdtempSync(path.join(os.tmpdir(), 'claupilot-empty-'));
+  const r = run(['sync', '--hook'], { stdin: JSON.stringify({ cwd: p }) });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), '');
+  assert.ok(!exists(p, '.claude'), '.claude must not be created in repos without Copilot files');
+});
+
+test('check (dry-run) reports without writing', () => {
+  const p = mkProject();
+  const r = run(['check', '--project', p, '--verbose']);
+  assert.match(r.stdout, /created/);
+  assert.ok(!exists(p, '.claude'), 'check must not write');
+});
+
+test('--no-links copies skill with managed marker', () => {
+  const p = mkProject();
+  run(['sync', '--project', p, '--no-links']);
+  const st = fs.lstatSync(path.join(p, '.claude', 'skills', 'pdf-tools'));
+  assert.ok(!st.isSymbolicLink(), 'expected a real directory copy');
+  assert.ok(exists(p, '.claude', 'skills', 'pdf-tools', '.claupilot-managed.json'));
+  // copied skill refreshes when source changes
+  const src = path.join(p, '.github', 'skills', 'pdf-tools', 'SKILL.md');
+  fs.writeFileSync(src, read(src) + '\nNEW LINE\n');
+  run(['sync', '--project', p, '--no-links']);
+  assert.match(read(p, '.claude', 'skills', 'pdf-tools', 'SKILL.md'), /NEW LINE/);
+});
+
+test('NAME.agent.md extension is accepted and stripped', () => {
+  const p = mkProject();
+  fs.writeFileSync(path.join(p, '.github', 'agents', 'security-auditor.agent.md'), [
+    '---',
+    'description: Audits code for security issues',
+    'tools: ["execute", "read", "search"]',
+    '---',
+    'You are a security auditor.',
+    '',
+  ].join('\n'));
+  run(['sync', '--project', p]);
+  const agent = read(p, '.claude', 'agents', 'security-auditor.md');
+  assert.match(agent, /name: security-auditor/);
+  assert.match(agent, /tools: \[/);
+  assert.match(agent, /Bash/);
+  assert.match(agent, /Grep/);
+});
+
+test('unknown Copilot tool → tools omitted (inherit all) with explanatory note', () => {
+  const p = mkProject();
+  fs.writeFileSync(path.join(p, '.github', 'agents', 'gh-helper.md'), [
+    '---',
+    'description: Works with GitHub issues',
+    'tools: ["read", "some-weird-tool"]',
+    '---',
+    'Body.',
+    '',
+  ].join('\n'));
+  run(['sync', '--project', p]);
+  const agent = read(p, '.claude', 'agents', 'gh-helper.md');
+  assert.doesNotMatch(agent, /^tools:/m);
+  assert.match(agent, /claupilot:notes.*some-weird-tool/);
+});
+
+test('MCP tool "server/tool" maps to mcp__server__tool', () => {
+  const p = mkProject();
+  fs.writeFileSync(path.join(p, '.github', 'agents', 'issue-bot.md'), [
+    '---',
+    'description: Manages issues via MCP',
+    'tools: ["read", "github/get_issue"]',
+    '---',
+    'Body.',
+    '',
+  ].join('\n'));
+  run(['sync', '--project', p]);
+  const agent = read(p, '.claude', 'agents', 'issue-bot.md');
+  assert.match(agent, /tools: \[.*mcp__github__get_issue.*\]/);
+});
+
+test('prompt frontmatter name/argument-hint/custom agent are honored', () => {
+  const p = mkProject();
+  fs.writeFileSync(path.join(p, '.github', 'prompts', 'db-review.prompt.md'), [
+    '---',
+    'name: review-db',
+    'description: Review database changes',
+    "argument-hint: 'migration file path'",
+    'agent: db-expert',
+    '---',
+    'Review the migration at ${input:file}.',
+    '',
+  ].join('\n'));
+  run(['sync', '--project', p]);
+  assert.ok(exists(p, '.claude', 'commands', 'review-db.md'), 'frontmatter name should define the command name');
+  const cmd = read(p, '.claude', 'commands', 'review-db.md');
+  assert.match(cmd, /argument-hint: "migration file path"/);
+  assert.match(cmd, /agent: db-expert/);
+  assert.match(cmd, /Review the migration at \$ARGUMENTS\./);
+});
+
+test('.agents/skills is discovered as a secondary skill source', () => {
+  const p = mkProject();
+  const dir = path.join(p, '.agents', 'skills', 'changelog');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'SKILL.md'), '---\nname: changelog\ndescription: Writes changelogs\n---\nBody.\n');
+  run(['sync', '--project', p]);
+  assert.ok(exists(p, '.claude', 'skills', 'changelog', 'SKILL.md'));
+});
+
+console.log(`\n${passed} passed, ${failures.length} failed`);
+if (failures.length) process.exit(1);

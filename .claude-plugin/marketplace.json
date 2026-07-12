@@ -1,0 +1,19 @@
+{
+  "name": "claupilot",
+  "owner": {
+    "name": "slipalison"
+  },
+  "metadata": {
+    "description": "Marketplace for the claupilot plugin — GitHub Copilot customization bridge for Claude Code",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "claupilot",
+      "source": "./",
+      "description": "Use your repository's GitHub Copilot customization (.github/copilot-instructions.md, instructions, prompts, agents, skills, AGENTS.md) from Claude Code — nothing Claude-specific is ever committed to the repo.",
+      "category": "workflow",
+      "keywords": ["github-copilot", "copilot-cli", "instructions", "skills", "agents", "bridge"]
+    }
+  ]
+}

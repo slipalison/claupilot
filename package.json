@@ -1,0 +1,47 @@
+{
+  "name": "@slipalison/claupilot",
+  "version": "0.1.0",
+  "description": "Use your repository's GitHub Copilot customization (.github/copilot-instructions.md, instructions, prompts, agents, skills) from Claude Code — without committing a single Claude-specific file.",
+  "type": "module",
+  "bin": {
+    "claupilot": "scripts/claupilot.mjs"
+  },
+  "scripts": {
+    "test": "node test/run.mjs",
+    "test:coverage": "c8 --reporter=lcov --reporter=text --include=scripts/** node test/run.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "claude-code",
+    "claude-code-plugin",
+    "github-copilot",
+    "copilot-cli",
+    "copilot-instructions",
+    "agent-skills",
+    "ai-coding-assistant"
+  ],
+  "author": "slipalison",
+  "license": "MIT",
+  "homepage": "https://github.com/slipalison/claupilot#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/slipalison/claupilot.git"
+  },
+  "bugs": {
+    "url": "https://github.com/slipalison/claupilot/issues"
+  },
+  "devDependencies": {
+    "c8": "^10.1.3"
+  },
+  "files": [
+    "scripts",
+    "commands",
+    "hooks",
+    ".claude-plugin",
+    "README.md",
+    "README.pt-BR.md",
+    "LICENSE"
+  ]
+}
