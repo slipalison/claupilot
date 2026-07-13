@@ -1,7 +1,7 @@
 {
   "name": "@slipalison/claupilot",
-  "version": "0.2.0",
-  "description": "Use your repository's GitHub Copilot customization (.github/copilot-instructions.md, instructions, prompts, agents, skills) from Claude Code — without committing a single Claude-specific file.",
+  "version": "0.3.0",
+  "description": "Use your repository's GitHub Copilot customization (.github/copilot-instructions.md, instructions, prompts, agents, skills) from Claude Code and OpenCode — without committing a single tool-specific file.",
   "type": "module",
   "bin": {
     "claupilot": "scripts/claupilot.mjs"
@@ -16,6 +16,7 @@
   "keywords": [
     "claude-code",
     "claude-code-plugin",
+    "opencode",
     "github-copilot",
     "copilot-cli",
     "copilot-instructions",
@@ -39,6 +40,7 @@
     "scripts",
     "commands",
     "hooks",
+    "opencode",
     ".claude-plugin",
     "README.md",
     "README.pt-BR.md",

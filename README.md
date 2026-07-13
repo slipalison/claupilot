@@ -1,6 +1,6 @@
 # claupilot
 
-> Use your repository's **GitHub Copilot customization** from **Claude Code** — without committing a single Claude-specific file.
+> Use your repository's **GitHub Copilot customization** from **Claude Code** and **OpenCode** — without committing a single tool-specific file.
 
 [![CI](https://github.com/slipalison/claupilot/actions/workflows/ci.yml/badge.svg)](https://github.com/slipalison/claupilot/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/%40slipalison%2Fclaupilot)](https://www.npmjs.com/package/@slipalison/claupilot)
@@ -12,14 +12,15 @@
 
 Your team (or company) standardizes on **GitHub Copilot** and its `.github/` customization layout —
 `copilot-instructions.md`, instruction files, prompt files, custom agents, skills. You prefer
-developing with **Claude Code**, but two constraints get in the way:
+developing with **Claude Code** (or **OpenCode**), but two constraints get in the way:
 
-1. Claude Code does not read any of Copilot's customization files.
-2. You are not allowed to commit anything Claude-specific (`CLAUDE.md`, `.claude/`, …) to the repo —
-   and duplicating the content by hand rots immediately.
+1. That tool does not read Copilot's customization files.
+2. You are not allowed to commit anything tool-specific (`CLAUDE.md`, `.claude/`, `.opencode/`, …)
+   to the repo — and duplicating the content by hand rots immediately.
 
-**claupilot** solves both. It bridges the Copilot structure into Claude Code *locally*, at session
-start, and keeps everything it creates invisible to git.
+**claupilot** solves both. It bridges the Copilot structure into your tool *locally*, at session
+start, and keeps everything it creates invisible to git. Claude Code is the default target;
+`--target opencode` (or `both`) does the same for OpenCode.
 
 ## What gets bridged
 
@@ -53,10 +54,13 @@ customization gets bridged automatically. No per-repo setup.
 **Standalone CLI (no plugin)** — run it manually or from your own tooling:
 
 ```bash
-npx @slipalison/claupilot sync          # bridge the current repo
+npx @slipalison/claupilot sync          # bridge the current repo (Claude Code)
 npx @slipalison/claupilot check         # dry-run: show what would change
 npx @slipalison/claupilot context       # preview the context that would be injected
 npx @slipalison/claupilot clean         # remove everything claupilot created
+
+npx @slipalison/claupilot sync --target opencode   # bridge for OpenCode instead
+npx @slipalison/claupilot sync --target both        # bridge for both tools at once
 ```
 
 **User-level hook (no plugin, auto-sync)** — add to `~/.claude/settings.json`:
@@ -80,7 +84,7 @@ npx @slipalison/claupilot clean         # remove everything claupilot created
 }
 ```
 
-## How it works
+## How it works (Claude Code)
 
 ```
 session start
@@ -134,6 +138,48 @@ first appearance (an `argument-hint` is derived, or passed through when the sour
 `${selection}` becomes a natural-language reference. A custom `agent:` in a prompt file maps to the
 bridged subagent of the same name.
 
+## OpenCode
+
+Everything above works for **[OpenCode](https://opencode.ai)** too — pass `--target opencode`
+(or `--target both`). The same `.github/` sources are bridged into OpenCode's native layout under
+a local, git-excluded `.opencode/`:
+
+| Copilot (committed, source of truth) | OpenCode (local, never committed) | How |
+|---|---|---|
+| `.github/copilot-instructions.md` | `.opencode/opencode.json` → `instructions` | Referenced **in place** — no copy; OpenCode resolves the path from the repo root |
+| `.github/instructions/*.instructions.md` | `.opencode/opencode.json` → `instructions` | Referenced in place (load unconditionally — OpenCode has no `applyTo` scoping) |
+| `AGENTS.md` | *(nothing)* | OpenCode reads it **natively** |
+| `.github/prompts/*.prompt.md` | `.opencode/commands/*.md` → `/name` | Generated; `${input:*}` → `$ARGUMENTS`/`$1..$N` |
+| `.github/agents/*.md`, `*.agent.md` | `.opencode/agents/*.md` (`mode: subagent`) | Generated; Copilot tool allowlist → OpenCode `permission` map |
+| `.github/skills/*/SKILL.md`, `.agents/skills/` | `.opencode/skills/*` | **Linked** (junction/symlink) — same open Agent Skills standard |
+
+Differences from the Claude Code bridge, by design:
+
+- **Instructions are referenced, not copied.** OpenCode resolves relative `instructions` paths from
+  the project root even when they're declared in `.opencode/opencode.json`, so `.github/` stays the
+  single source of truth. Because OpenCode has no `applyTo` equivalent, instruction files load
+  unconditionally — each file's frontmatter still carries its glob for the model to self-scope.
+- **`.opencode/opencode.json` deep-merges** with any `opencode.json` you already have (OpenCode
+  unions + dedupes `instructions`), so claupilot never clobbers your config. A pre-existing
+  `.opencode/opencode.json` that claupilot didn't create is left untouched (skip + warn).
+- **Models** are dropped (OpenCode uses its configured model) and noted — OpenCode needs a
+  version-pinned `provider/model` slug that a Copilot hint can't be turned into safely.
+
+**Auto-sync (recommended)** — install the OpenCode plugin so every session re-bridges on its own,
+the way the Claude Code plugin does:
+
+```bash
+mkdir -p ~/.config/opencode/plugin
+curl -fsSL https://raw.githubusercontent.com/slipalison/claupilot/main/opencode/plugin/claupilot.js \
+  -o ~/.config/opencode/plugin/claupilot.js
+```
+
+The plugin runs `claupilot sync --target opencode` at session start and also merges the discovered
+instruction files into the in-memory config so they apply immediately (requires Node ≥ 18 on PATH).
+Once `.opencode/` exists, OpenCode drops its own `node_modules`/`.gitignore` inside it — those are
+OpenCode's, ignored by its own `.gitignore`, and the whole directory is hidden from git by claupilot
+anyway.
+
 ## Guarantees
 
 - **Zero repo footprint.** Nothing claupilot writes is visible to git. It edits only
@@ -178,8 +224,8 @@ bridged subagent of the same name.
 and [dotagent](https://github.com/johnlindquist/dotagent) all solve multi-tool config sync by owning
 the source of truth in their own directory and *generating* the per-tool files — which are then
 committed (or force `.gitignore` edits). claupilot is the opposite shape: **Copilot's committed
-layout stays the source of truth, and the Claude side is a disposable, git-invisible, local cache.**
-Nothing to adopt, nothing to commit, nothing for teammates to see.
+layout stays the source of truth, and the Claude Code / OpenCode side is a disposable,
+git-invisible, local cache.** Nothing to adopt, nothing to commit, nothing for teammates to see.
 
 ## Development
 

@@ -30,6 +30,7 @@ function run(args, { cwd, stdin } = {}) {
   delete env.CLAUPILOT_DISABLE;
   delete env.CLAUPILOT_NO_LINKS;
   delete env.CLAUPILOT_INLINE_LIMIT;
+  delete env.CLAUPILOT_TARGET;
   const r = spawnSync(process.execPath, [SCRIPT, ...args], {
     cwd: cwd || process.cwd(),
     input: stdin,
@@ -354,6 +355,216 @@ test('.agents/skills is discovered as a secondary skill source', () => {
   fs.writeFileSync(path.join(dir, 'SKILL.md'), '---\nname: changelog\ndescription: Writes changelogs\n---\nBody.\n');
   run(['sync', '--project', p]);
   assert.ok(exists(p, '.claude', 'skills', 'changelog', 'SKILL.md'));
+});
+
+// ---------------------------------------------------------------------------
+// OpenCode target (--target opencode)
+
+test('opencode: agent is generated with subagent mode, mapped permission and marker', () => {
+  const p = mkProject();
+  const r = run(['sync', '--target', 'opencode', '--project', p]);
+  assert.equal(r.status, 0, r.stderr);
+  const agent = read(p, '.opencode', 'agents', 'db-expert.md');
+  assert.match(agent, /description: "Database migration and query optimization expert"/);
+  assert.match(agent, /^mode: subagent$/m);
+  // Copilot ["shell","read","write"] → allow bash/read/edit, deny the rest of the managed set
+  assert.match(agent, /^permission:$/m);
+  assert.match(agent, /^ {2}bash: allow$/m);
+  assert.match(agent, /^ {2}read: allow$/m);
+  assert.match(agent, /^ {2}edit: allow$/m);
+  assert.match(agent, /^ {2}grep: deny$/m);
+  assert.match(agent, /^ {2}websearch: deny$/m);
+  assert.match(agent, /claupilot:managed source="\.github\/agents\/db-expert\.md"/);
+  assert.match(agent, /You are a database expert/);
+  // Claude-only shapes must not leak
+  assert.doesNotMatch(agent, /^tools: \[/m);
+  assert.doesNotMatch(agent, /^model:/m);
+});
+
+test('opencode: model has no OpenCode alias → dropped with a note', () => {
+  const p = mkProject();
+  run(['sync', '--target', 'opencode', '--project', p]);
+  const agent = read(p, '.opencode', 'agents', 'db-expert.md');
+  assert.match(agent, /claupilot:notes.*claude-sonnet-4\.5.*not carried over/);
+});
+
+test('opencode: prompt becomes a command with $ARGUMENTS and no argument-hint', () => {
+  const p = mkProject();
+  run(['sync', '--target', 'opencode', '--project', p]);
+  const cmd = read(p, '.opencode', 'commands', 'review.md');
+  assert.match(cmd, /description: "Review code for security issues"/);
+  assert.match(cmd, /Review \$ARGUMENTS for security issues\./);
+  assert.doesNotMatch(cmd, /\$\{input/);
+  // OpenCode commands have no argument-hint field
+  assert.doesNotMatch(cmd, /argument-hint/);
+  assert.match(cmd, /claupilot:managed source="\.github\/prompts\/review\.prompt\.md"/);
+});
+
+test('opencode: instructions are referenced in place via opencode.json + sidecar', () => {
+  const p = mkProject();
+  run(['sync', '--target', 'opencode', '--project', p]);
+  const cfg = JSON.parse(read(p, '.opencode', 'opencode.json'));
+  assert.equal(cfg.$schema, 'https://opencode.ai/config.json');
+  assert.deepEqual(cfg.instructions, [
+    '.github/copilot-instructions.md',
+    '.github/instructions/typescript.instructions.md',
+  ]);
+  // ownership sidecar exists and records the same list
+  const sidecar = JSON.parse(read(p, '.opencode', '.claupilot.json'));
+  assert.equal(sidecar.managed, 'opencode.json');
+  assert.deepEqual(sidecar.instructions, cfg.instructions);
+  // AGENTS.md is read natively by OpenCode — never duplicated into opencode.json
+  assert.doesNotMatch(read(p, '.opencode', 'opencode.json'), /AGENTS\.md/);
+});
+
+test('opencode: skill directory is linked under .opencode/skills', () => {
+  const p = mkProject();
+  run(['sync', '--target', 'opencode', '--project', p]);
+  assert.match(read(p, '.opencode', 'skills', 'pdf-tools', 'SKILL.md'), /Extract text and tables/);
+  assert.ok(exists(p, '.opencode', 'skills', 'pdf-tools', 'scripts', 'extract.py'));
+});
+
+test('opencode: git exclude adds a separate /.opencode/ block, idempotently', function () {
+  if (!HAS_GIT) return;
+  const p = mkProject();
+  run(['sync', '--target', 'opencode', '--project', p]);
+  run(['sync', '--target', 'opencode', '--project', p]);
+  const excl = read(p, '.git', 'info', 'exclude');
+  assert.equal(excl.split('>>> claupilot:opencode').length, 2, 'opencode exclude block duplicated');
+  assert.match(excl, /^\/\.opencode\/$/m);
+  const st = spawnSync('git', ['status', '--porcelain'], { cwd: p, encoding: 'utf8', shell: false });
+  assert.doesNotMatch(st.stdout, /\.opencode/);
+});
+
+test('opencode: --hook emits {instructions:[...]} JSON on stdout', () => {
+  const p = mkProject();
+  const r = run(['sync', '--target', 'opencode', '--hook'], { stdin: JSON.stringify({ cwd: p }) });
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.deepEqual(out.instructions, [
+    '.github/copilot-instructions.md',
+    '.github/instructions/typescript.instructions.md',
+  ]);
+  // must NOT emit the Claude SessionStart shape
+  assert.equal(out.hookSpecificOutput, undefined);
+});
+
+test('opencode: second sync is a no-op (idempotent)', () => {
+  const p = mkProject();
+  run(['sync', '--target', 'opencode', '--project', p]);
+  const before = read(p, '.opencode', 'agents', 'db-expert.md');
+  const r = run(['sync', '--target', 'opencode', '--project', p, '--verbose']);
+  assert.match(r.stdout, /unchanged/);
+  assert.doesNotMatch(r.stdout, /created:/);
+  assert.equal(read(p, '.opencode', 'agents', 'db-expert.md'), before);
+});
+
+test('opencode: unmappable tool → no permission block (inherit all) with a note', () => {
+  const p = mkProject();
+  fs.writeFileSync(path.join(p, '.github', 'agents', 'gh-helper.md'), [
+    '---',
+    'description: Works with GitHub issues',
+    'tools: ["read", "some-weird-tool"]',
+    '---',
+    'Body.',
+    '',
+  ].join('\n'));
+  run(['sync', '--target', 'opencode', '--project', p]);
+  const agent = read(p, '.opencode', 'agents', 'gh-helper.md');
+  assert.doesNotMatch(agent, /^permission:$/m);
+  assert.match(agent, /claupilot:notes.*some-weird-tool/);
+});
+
+test('opencode: MCP "server/tool" is not restricted (inherit all) with a note', () => {
+  const p = mkProject();
+  fs.writeFileSync(path.join(p, '.github', 'agents', 'issue-bot.md'), [
+    '---',
+    'description: Manages issues via MCP',
+    'tools: ["read", "github/get_issue"]',
+    '---',
+    'Body.',
+    '',
+  ].join('\n'));
+  run(['sync', '--target', 'opencode', '--project', p]);
+  const agent = read(p, '.opencode', 'agents', 'issue-bot.md');
+  assert.doesNotMatch(agent, /^permission:$/m);
+  assert.match(agent, /claupilot:notes.*github\/get_issue/);
+});
+
+test('opencode: pre-existing unmanaged opencode.json is left untouched', () => {
+  const p = mkProject();
+  fs.mkdirSync(path.join(p, '.opencode'), { recursive: true });
+  const mine = '{\n  "model": "anthropic/claude-sonnet-4"\n}\n';
+  fs.writeFileSync(path.join(p, '.opencode', 'opencode.json'), mine);
+  const r = run(['sync', '--target', 'opencode', '--project', p, '--verbose']);
+  assert.equal(read(p, '.opencode', 'opencode.json'), mine, 'user opencode.json was modified');
+  assert.match(r.stdout, /skipped/);
+  assert.ok(!exists(p, '.opencode', '.claupilot.json'), 'sidecar must not be written when skipping');
+  // the other assets are still bridged
+  assert.ok(exists(p, '.opencode', 'agents', 'db-expert.md'));
+});
+
+test('opencode: deleted source removes generated file and prunes config (stale cleanup)', () => {
+  const p = mkProject();
+  run(['sync', '--target', 'opencode', '--project', p]);
+  fs.rmSync(path.join(p, '.github', 'agents', 'db-expert.md'));
+  fs.rmSync(path.join(p, '.github', 'copilot-instructions.md'));
+  fs.rmSync(path.join(p, '.github', 'instructions', 'typescript.instructions.md'));
+  run(['sync', '--target', 'opencode', '--project', p]);
+  assert.ok(!exists(p, '.opencode', 'agents', 'db-expert.md'), 'stale agent not removed');
+  // no instruction sources left → managed opencode.json is removed
+  assert.ok(!exists(p, '.opencode', 'opencode.json'), 'stale opencode.json not removed');
+});
+
+test('opencode: user file without marker is never touched', () => {
+  const p = mkProject();
+  fs.mkdirSync(path.join(p, '.opencode', 'commands'), { recursive: true });
+  fs.writeFileSync(path.join(p, '.opencode', 'commands', 'review.md'), 'MINE, HANDS OFF');
+  const r = run(['sync', '--target', 'opencode', '--project', p, '--verbose']);
+  assert.equal(read(p, '.opencode', 'commands', 'review.md'), 'MINE, HANDS OFF');
+  assert.match(r.stdout, /skipped/);
+});
+
+test('target both generates both trees and two independent exclude blocks', function () {
+  const p = mkProject();
+  run(['sync', '--target', 'both', '--project', p]);
+  assert.ok(exists(p, '.claude', 'agents', 'db-expert.md'));
+  assert.ok(exists(p, '.opencode', 'agents', 'db-expert.md'));
+  if (HAS_GIT) {
+    const excl = read(p, '.git', 'info', 'exclude');
+    assert.match(excl, /^\/\.claude\/$/m);
+    assert.match(excl, /^\/\.opencode\/$/m);
+  }
+});
+
+test('clean --target opencode removes only opencode assets and its exclude block', () => {
+  const p = mkProject();
+  run(['sync', '--target', 'both', '--project', p]);
+  run(['clean', '--target', 'opencode', '--project', p]);
+  assert.ok(!exists(p, '.opencode'), '.opencode should be gone');
+  assert.ok(exists(p, '.claude', 'agents', 'db-expert.md'), 'claude assets must survive an opencode clean');
+  if (HAS_GIT) {
+    const excl = read(p, '.git', 'info', 'exclude');
+    assert.doesNotMatch(excl, />>> claupilot:opencode/);
+    assert.match(excl, /^\/\.claude\/$/m, 'claude exclude block must survive');
+  }
+});
+
+test('context --target opencode lists instructions, agents and commands', () => {
+  const p = mkProject();
+  const r = run(['context', '--target', 'opencode', '--project', p]);
+  assert.match(r.stdout, /bridged into OpenCode/);
+  assert.match(r.stdout, /\.github\/copilot-instructions\.md/);
+  assert.match(r.stdout, /db-expert/);
+  assert.match(r.stdout, /\/review/);
+  assert.ok(!exists(p, '.opencode'), 'context is a dry-run and must not write');
+});
+
+test('unknown --target fails cleanly (non-hook exit 1)', () => {
+  const p = mkProject();
+  const r = run(['sync', '--target', 'bogus', '--project', p]);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /unknown --target "bogus"/);
 });
 
 console.log(`\n${passed} passed, ${failures.length} failed`);
