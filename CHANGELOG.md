@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.3.0 — 2026-07-13
+
+- **OpenCode support.** `--target opencode` (or `both`) bridges the same `.github/` Copilot
+  layout into [OpenCode](https://opencode.ai)'s native customization; `--target claude`
+  stays the default, so existing behavior is unchanged.
+  - `.github/agents/*.md` → `.opencode/agents/*.md` (`mode: subagent`; Copilot tool allowlists
+    become an OpenCode `permission` map, or inherit-all + note when a token can't be mapped).
+  - `.github/prompts/*.prompt.md` → `.opencode/commands/*.md` (`${input:*}` → `$ARGUMENTS`/`$1..$N`).
+  - `.github/copilot-instructions.md` and `.github/instructions/*.instructions.md` are referenced
+    in place from `.opencode/opencode.json` `instructions` (no copy — `.github/` stays the source
+    of truth; OpenCode has no `applyTo` scoping, so they load unconditionally). `AGENTS.md` is read
+    natively by OpenCode and needs no bridging.
+  - `.github/skills/` and `.agents/skills/` → `.opencode/skills/` (junction/symlink, copy fallback).
+  - Everything stays out of git via a separate `/.opencode/` block in `.git/info/exclude`; a
+    pre-existing, unmanaged `.opencode/opencode.json` is never modified (skip + warn).
+- **OpenCode plugin** (`opencode/plugin/claupilot.js`): drop it in `~/.config/opencode/plugin/`
+  for zero-effort auto-sync every session (the analog of the Claude Code SessionStart hook). It
+  runs `sync --target opencode` and merges the discovered instruction files into the in-memory
+  config so they apply immediately.
+- New `--target claude|opencode|both` flag and `CLAUPILOT_TARGET` env var; `check`, `clean` and
+  `context` are all target-aware. Model hints with no OpenCode equivalent are dropped (OpenCode
+  uses its configured model) and noted, mirroring the Claude translator's conservative stance.
+
 ## 0.2.0 — 2026-07-12
 
 - `.github/instructions/*.instructions.md` now materialize as **native Claude Code rules** under

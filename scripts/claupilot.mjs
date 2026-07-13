@@ -1,9 +1,14 @@
 #!/usr/bin/env node
 /**
- * claupilot — use a repository's GitHub Copilot customization from Claude Code,
- * without committing any Claude-specific file to the repository.
+ * claupilot — use a repository's GitHub Copilot customization from Claude Code
+ * (and, with `--target opencode`, from OpenCode) without committing any tool-specific
+ * file to the repository.
  *
- * Bridged sources (repo, committed)          → Claude Code destinations (local, untracked)
+ * The `.github/` Copilot layout is discovered once (target-agnostic) and translated into
+ * the native customization of the chosen coding CLI. Pick with `--target claude|opencode|both`
+ * (default `claude` — the original behavior is unchanged).
+ *
+ * Bridged sources (repo, committed)          → Claude Code (`--target claude`, local, untracked)
  *   .github/copilot-instructions.md          → injected as session context (SessionStart hook)
  *   AGENTS.md                                → injected as session context
  *   .github/instructions/*.instructions.md   → .claude/rules/*.md     (path-scoped rules, generated)
@@ -11,8 +16,17 @@
  *   .github/agents/*.md                      → .claude/agents/*.md    (generated)
  *   .github/skills/** and .agents/skills/**  → .claude/skills/*       (symlink/junction, copy fallback)
  *
+ * Bridged sources (repo, committed)          → OpenCode (`--target opencode`, local, untracked)
+ *   .github/copilot-instructions.md          → .opencode/opencode.json "instructions" (referenced in place)
+ *   .github/instructions/*.instructions.md   → .opencode/opencode.json "instructions" (referenced in place)
+ *   AGENTS.md                                → read natively by OpenCode (no bridging needed)
+ *   .github/prompts/*.prompt.md              → .opencode/commands/*.md (generated)
+ *   .github/agents/*.md                      → .opencode/agents/*.md  (generated)
+ *   .github/skills/** and .agents/skills/**  → .opencode/skills/*     (symlink/junction, copy fallback)
+ *
  * Everything claupilot writes stays out of git via .git/info/exclude (never .gitignore).
- * Runs as a Claude Code SessionStart hook (`sync --hook`) or as a standalone CLI.
+ * Runs as a Claude Code SessionStart hook (`sync --hook`), an OpenCode plugin
+ * (`sync --target opencode --hook`, see opencode/plugin/claupilot.js) or a standalone CLI.
  * Cross-platform: Windows (junctions, no admin needed) and Linux/macOS (symlinks).
  * Zero dependencies. Node >= 18.
  */
@@ -26,7 +40,19 @@ const TRANSLATOR_VERSION = '2';
 const MARKER_RE = /<!--\s*claupilot:managed\s+source="([^"]+)"\s+hash="([^"]+)"\s+v="([^"]+)"\s*-->/;
 const EXCLUDE_BEGIN = '# >>> claupilot (auto-managed local bridge for Claude Code — safe to delete) >>>';
 const EXCLUDE_END = '# <<< claupilot <<<';
+// OpenCode gets its own exclude block so `--target claude` and `--target opencode` never
+// overwrite each other's line in .git/info/exclude (the Claude markers above are kept
+// verbatim for backward compatibility with already-synced repos).
+const EXCLUDE_BEGIN_OC = '# >>> claupilot:opencode (auto-managed local bridge for OpenCode — safe to delete) >>>';
+const EXCLUDE_END_OC = '# <<< claupilot:opencode <<<';
 const COPY_MARKER = '.claupilot-managed.json';
+// OpenCode config file we own (deep-merges with any user opencode.json — instructions
+// concatenate + dedupe, so we never clobber the user's config) and its ownership sidecar.
+const OC_CONFIG_FILE = 'opencode.json';
+const OC_CONFIG_SIDECAR = '.claupilot.json';
+const OC_SCHEMA_URL = 'https://opencode.ai/config.json';
+
+const TARGETS = new Set(['claude', 'opencode']);
 
 // ---------------------------------------------------------------------------
 // small utils
@@ -207,6 +233,69 @@ function mapModel(model) {
   return null; // GPT/Gemini/etc: let Claude Code use its session model
 }
 
+// ---------------------------------------------------------------------------
+// translation maps: Copilot → OpenCode
+//
+// OpenCode references models as "provider/model" (e.g. "anthropic/claude-sonnet-4-...")
+// with version-pinned slugs from models.dev — there is no short alias like Claude Code's
+// "sonnet". A Copilot model hint ("gpt-4o", "claude-3.5-sonnet") can't be turned into a
+// valid provider slug without guessing a version, and an invalid string would make OpenCode
+// error, so we drop it (OpenCode falls back to the user's configured model) and note it —
+// the same conservative stance mapModel() takes for non-Claude models.
+function mapModelOpenCode(model) {
+  return null;
+}
+
+// OpenCode gates tools through a coarse `permission` map (allow | ask | deny). These are the
+// gateable "action" keys we manage; `edit` covers write/edit/apply_patch. We deliberately
+// leave skill/question/lsp/todoread at their defaults (a Copilot allowlist never mentions them).
+const OC_PERMISSION_KEYS = ['bash', 'read', 'edit', 'grep', 'glob', 'list', 'webfetch', 'websearch', 'task', 'todowrite'];
+
+const TOOL_MAP_OPENCODE = {
+  // execution
+  execute: ['bash'], shell: ['bash'], bash: ['bash'], powershell: ['bash'],
+  runcommands: ['bash'], runtasks: ['task'], runinterminal: ['bash'], terminal: ['bash'],
+  // reading
+  read: ['read'], notebookread: ['read'], readfile: ['read'], view: ['read'],
+  // editing
+  edit: ['edit'], multiedit: ['edit'], write: ['edit'], notebookedit: ['edit'],
+  editfiles: ['edit'], createfile: ['edit'], new: ['edit'], str_replace: ['edit'],
+  // search
+  search: ['grep', 'glob', 'read'], grep: ['grep'], glob: ['glob'],
+  codebase: ['read', 'grep', 'glob'], searchresults: ['grep'],
+  findtestfiles: ['grep', 'glob'], usages: ['grep'],
+  // web
+  web: ['websearch', 'webfetch'], websearch: ['websearch'], 'web-search': ['websearch'],
+  webfetch: ['webfetch'], 'web-fetch': ['webfetch'], fetch: ['webfetch'],
+  // delegation
+  agent: ['task'], 'custom-agent': ['task'], customagent: ['task'], task: ['task'], subagent: ['task'],
+  // planning
+  todo: ['todowrite'], todowrite: ['todowrite'], todos: ['todowrite'],
+};
+
+// Copilot `tools` is an allowlist. In OpenCode that means: allow the mapped keys, deny the
+// rest of the managed set. Mirrors mapTools(): if any token can't be mapped (unknown tool, or
+// an MCP "server/tool" whose OpenCode name we can't safely predict), we omit the restriction
+// entirely — inheriting all tools is safer than silently dropping a capability.
+function mapToolsOpenCode(copilotTools) {
+  const tokens = asList(copilotTools);
+  if (tokens.length === 0) return { permission: null, dropped: [] };
+  const allow = new Set();
+  const dropped = [];
+  for (const t of tokens) {
+    if (t.includes('/')) { dropped.push(t); continue; } // MCP tool naming differs in OpenCode
+    const norm = t.toLowerCase().replace(/[^a-z0-9_-]/g, '');
+    if (ALL_TOOLS_TOKENS.has(norm)) return { permission: null, dropped: [] };
+    const m = TOOL_MAP_OPENCODE[norm];
+    if (m) m.forEach((x) => allow.add(x));
+    else dropped.push(t);
+  }
+  if (dropped.length > 0) return { permission: null, dropped };
+  const permission = {};
+  for (const key of OC_PERMISSION_KEYS) permission[key] = allow.has(key) ? 'allow' : 'deny';
+  return { permission, dropped };
+}
+
 function sanitizeName(name) {
   return String(name).trim().toLowerCase()
     .replace(/\s+/g, '-')
@@ -261,21 +350,15 @@ function translateAgent(root, srcPath) {
 const INPUT_VAR_RE = /\$\{input(?::([A-Za-z0-9_-]+))?(?::[^}]*)?\}/g;
 const SELECTION_VAR_RE = /\$\{(?:selection|selectedText)\}/g;
 
-function translatePrompt(root, srcPath) {
-  const raw = readText(srcPath);
-  const { attrs, body } = splitFrontmatter(raw);
-  const sourceRel = rel(root, srcPath);
-  const base = path.basename(srcPath).replace(/\.prompt\.md$/i, '').replace(/\.md$/i, '');
-  const name = sanitizeName(attrs.name || base);
-  const description = attrs.description || `Prompt "${name}" (bridged from ${sourceRel})`;
-  const model = mapModel(attrs.model);
-  // "agent:" replaced legacy "mode:"; built-in values (ask/edit/agent/plan) have no
-  // Claude equivalent, but a custom agent name maps to the bridged subagent
+// Shared prompt translation for Claude commands and OpenCode commands: resolve the target agent
+// (a custom Copilot agent name — built-in ask/edit/agent/plan modes have no equivalent) and rewrite
+// ${input:*} → $ARGUMENTS (single var) or $1..$N (multiple, by first appearance) plus ${selection},
+// the vocabulary both Claude Code and OpenCode understand.
+function translatePromptBody(attrs, body) {
   const agentAttr = attrs.agent || attrs.mode;
   const customAgent = agentAttr && !['ask', 'edit', 'agent', 'plan'].includes(String(agentAttr).toLowerCase())
     ? sanitizeName(agentAttr) : null;
 
-  // ${input:x} → $ARGUMENTS (single var) or $1..$N (multiple vars, by first appearance)
   const varOrder = [];
   for (const m of body.matchAll(INPUT_VAR_RE)) {
     const v = m[1] || 'input';
@@ -288,6 +371,18 @@ function translatePrompt(root, srcPath) {
     newBody = newBody.replace(INPUT_VAR_RE, (_, v) => `$${varOrder.indexOf(v || 'input') + 1}`);
   }
   newBody = newBody.replace(SELECTION_VAR_RE, 'the code the user is referring to (ask if unclear)');
+  return { customAgent, varOrder, newBody };
+}
+
+function translatePrompt(root, srcPath) {
+  const raw = readText(srcPath);
+  const { attrs, body } = splitFrontmatter(raw);
+  const sourceRel = rel(root, srcPath);
+  const base = path.basename(srcPath).replace(/\.prompt\.md$/i, '').replace(/\.md$/i, '');
+  const name = sanitizeName(attrs.name || base);
+  const description = attrs.description || `Prompt "${name}" (bridged from ${sourceRel})`;
+  const model = mapModel(attrs.model);
+  const { customAgent, varOrder, newBody } = translatePromptBody(attrs, body);
 
   const fm = [`description: ${yamlQuote(description)}`];
   const hint = attrs['argument-hint'] || (varOrder.length ? varOrder.map((v) => `<${v}>`).join(' ') : null);
@@ -340,6 +435,89 @@ function translateInstruction(root, srcPath, instrRoot) {
     '',
   ].join('\n');
   return { name: base, fileName, content: out, hash, sourceRel, applyTo: globs.join(', ') || '**' };
+}
+
+// ---------------------------------------------------------------------------
+// translators: Copilot → OpenCode
+
+// .github/agents/*.md → .opencode/agents/*.md. Copilot custom agents are specialized
+// delegates, so they become OpenCode subagents (invoked via @mention or the task tool).
+function translateAgentOpenCode(root, srcPath) {
+  const raw = readText(srcPath);
+  const { attrs, body } = splitFrontmatter(raw);
+  const sourceRel = rel(root, srcPath);
+  const base = path.basename(srcPath).replace(/\.agent\.md$/i, '').replace(/\.md$/i, '');
+  const name = sanitizeName(attrs.name || base);
+  const description = attrs.description || `Custom agent "${name}" (bridged from ${sourceRel})`;
+  const { permission, dropped } = mapToolsOpenCode(attrs.tools);
+  const model = mapModelOpenCode(attrs.model);
+
+  const fm = [`description: ${yamlQuote(description)}`, 'mode: subagent'];
+  if (model) fm.push(`model: ${model}`);
+  if (permission) {
+    fm.push('permission:');
+    for (const key of OC_PERMISSION_KEYS) fm.push(`  ${key}: ${permission[key]}`);
+  }
+
+  const notes = [];
+  if (dropped.length) notes.push(`Copilot tools not mapped (${dropped.join(', ')}) — inheriting all tools.`);
+  if (attrs.model) notes.push(`Copilot model "${attrs.model}" not carried over — OpenCode uses its configured model.`);
+
+  const hash = sha(raw, TRANSLATOR_VERSION, 'opencode');
+  const out = [
+    '---', ...fm, '---',
+    marker(sourceRel, hash),
+    ...(notes.length ? [`<!-- claupilot:notes ${notes.join(' | ')} -->`] : []),
+    '',
+    body.trim(),
+    '',
+  ].join('\n');
+  return { name, fileName: `${name}.md`, content: out, hash, sourceRel };
+}
+
+// .github/prompts/*.prompt.md → .opencode/commands/*.md. OpenCode uses the same $ARGUMENTS/$1
+// placeholder vocabulary as Claude Code, so the variable translation is identical; OpenCode
+// commands have no `argument-hint` field, so it is dropped.
+function translateCommandOpenCode(root, srcPath) {
+  const raw = readText(srcPath);
+  const { attrs, body } = splitFrontmatter(raw);
+  const sourceRel = rel(root, srcPath);
+  const base = path.basename(srcPath).replace(/\.prompt\.md$/i, '').replace(/\.md$/i, '');
+  const name = sanitizeName(attrs.name || base);
+  const description = attrs.description || `Prompt "${name}" (bridged from ${sourceRel})`;
+  const model = mapModelOpenCode(attrs.model);
+  const { customAgent, newBody } = translatePromptBody(attrs, body);
+
+  const fm = [`description: ${yamlQuote(description)}`];
+  if (model) fm.push(`model: ${model}`);
+  if (customAgent) fm.push(`agent: ${customAgent}`);
+
+  const notes = [];
+  if (attrs.model) notes.push(`Copilot model "${attrs.model}" not carried over — OpenCode uses its configured model.`);
+  if (attrs.tools) notes.push('Copilot "tools" list not carried over to the command — restrict tools on a bridged agent instead.');
+
+  const hash = sha(raw, TRANSLATOR_VERSION, 'opencode');
+  const out = [
+    '---', ...fm, '---',
+    marker(sourceRel, hash),
+    ...(notes.length ? [`<!-- claupilot:notes ${notes.join(' | ')} -->`] : []),
+    '',
+    newBody.trim(),
+    '',
+  ].join('\n');
+  return { name, fileName: `${name}.md`, content: out, hash, sourceRel };
+}
+
+// copilot-instructions.md + instructions/*.instructions.md are referenced in place: OpenCode
+// resolves `instructions` globs from the project root even when declared in .opencode/opencode.json,
+// so no copy is needed — .github/ stays the single source of truth. OpenCode has no `applyTo`
+// path-scoping, so these load unconditionally (their frontmatter still carries the glob for the
+// model to self-scope). AGENTS.md is intentionally absent: OpenCode reads it natively.
+function openCodeInstructionPaths(root, d) {
+  const paths = [];
+  if (d.copilotInstructions) paths.push(rel(root, d.copilotInstructions.path));
+  for (const i of d.instructions) paths.push(i.rel);
+  return paths;
 }
 
 // ---------------------------------------------------------------------------
@@ -502,75 +680,86 @@ function readCopyMarker(dest) {
   }
 }
 
-function syncSkills(root, skills, report, { dryRun, noLinks }) {
-  const destRoot = path.join(root, '.claude', 'skills');
+function syncSkills(root, skills, report, { dryRun, noLinks, skillsDestRoot }) {
+  const destRoot = skillsDestRoot || path.join(root, '.claude', 'skills');
   const managed = new Set(skills.map((s) => s.name));
   if (skills.length && !dryRun) fs.mkdirSync(destRoot, { recursive: true });
+  for (const s of skills) syncOneSkill(root, s, path.join(destRoot, s.name), report, { dryRun, noLinks });
+  cleanupOrphanSkills(root, destRoot, managed, report, dryRun);
+}
 
-  for (const s of skills) {
-    const dest = path.join(destRoot, s.name);
-    const sourceRel = rel(root, s.dir);
-    const target = linkTargetOf(dest);
+// Reconcile one skill's dest against its source: a link, an existing managed copy, or absent.
+function syncOneSkill(root, s, dest, report, opts) {
+  const target = linkTargetOf(dest);
+  if (target) return reconcileSkillLink(root, s, dest, target, report, opts.dryRun);
+  if (exists(dest)) return reconcileSkillCopy(root, s, dest, report, opts);
+  return materializeSkill(root, s, dest, report, opts);
+}
 
-    if (target) {
-      if (path.resolve(target) === path.resolve(s.dir)) {
-        report.unchanged.push(`${rel(root, dest)} → ${sourceRel}`);
-      } else if (isManagedSkillPath(root, target)) {
-        if (!dryRun) { fs.rmSync(dest, { recursive: true, force: true }); makeLink(s.dir, dest); }
-        report.updated.push(`${rel(root, dest)} → ${sourceRel}`);
-      } else {
-        report.skipped.push(`${rel(root, dest)} is a link not managed by claupilot — left untouched`);
-      }
-      continue;
-    }
-
-    if (exists(dest)) {
-      const cm = readCopyMarker(dest);
-      if (!cm) {
-        report.skipped.push(`${rel(root, dest)} exists and is not managed by claupilot — left untouched`);
-        continue;
-      }
-      const srcHash = hashDir(s.dir);
-      if (cm.hash === srcHash && noLinks) {
-        report.unchanged.push(rel(root, dest));
-        continue;
-      }
-      if (!dryRun) {
-        if (noLinks) copySkill(s.dir, dest, sourceRel);
-        else {
-          fs.rmSync(dest, { recursive: true, force: true });
-          try { makeLink(s.dir, dest); } catch { copySkill(s.dir, dest, sourceRel); }
-        }
-      }
-      report.updated.push(`${rel(root, dest)} ← ${sourceRel}`);
-      continue;
-    }
-
-    if (!dryRun) {
-      if (noLinks) copySkill(s.dir, dest, sourceRel);
-      else {
-        try { makeLink(s.dir, dest); } catch (e) {
-          report.warnings.push(`link failed for ${s.name} (${e.code || e.message}) — copied instead`);
-          copySkill(s.dir, dest, sourceRel);
-        }
-      }
-    }
-    report.created.push(`${rel(root, dest)} → ${sourceRel}`);
+// dest is a symlink/junction: keep it if it already points at the source, re-point it if it's one
+// of ours (into .github/skills or .agents/skills), otherwise leave the user's link untouched.
+function reconcileSkillLink(root, s, dest, target, report, dryRun) {
+  const sourceRel = rel(root, s.dir);
+  if (path.resolve(target) === path.resolve(s.dir)) {
+    report.unchanged.push(`${rel(root, dest)} → ${sourceRel}`);
+  } else if (isManagedSkillPath(root, target)) {
+    if (!dryRun) { fs.rmSync(dest, { recursive: true, force: true }); makeLink(s.dir, dest); }
+    report.updated.push(`${rel(root, dest)} → ${sourceRel}`);
+  } else {
+    report.skipped.push(`${rel(root, dest)} is a link not managed by claupilot — left untouched`);
   }
+}
 
-  // orphans
-  if (isDir(destRoot)) {
-    for (const e of fs.readdirSync(destRoot, { withFileTypes: true })) {
-      const dest = path.join(destRoot, e.name);
-      if (managed.has(e.name)) continue;
-      const target = linkTargetOf(dest);
-      const isManagedLink = target && isManagedSkillPath(root, target);
-      const isManagedCopy = !target && e.isDirectory() && readCopyMarker(dest);
-      if (isManagedLink || isManagedCopy) {
-        // managed entry whose source is no longer discovered → stale, remove
-        if (!dryRun) fs.rmSync(dest, { recursive: true, force: true });
-        report.removed.push(rel(root, dest));
+// dest is a real directory: refresh it only if it is a claupilot copy (marker present) whose source
+// changed; an unmanaged directory is left alone.
+function reconcileSkillCopy(root, s, dest, report, { dryRun, noLinks }) {
+  const sourceRel = rel(root, s.dir);
+  const cm = readCopyMarker(dest);
+  if (!cm) {
+    report.skipped.push(`${rel(root, dest)} exists and is not managed by claupilot — left untouched`);
+    return;
+  }
+  if (cm.hash === hashDir(s.dir) && noLinks) {
+    report.unchanged.push(rel(root, dest));
+    return;
+  }
+  if (!dryRun) {
+    if (noLinks) copySkill(s.dir, dest, sourceRel);
+    else {
+      fs.rmSync(dest, { recursive: true, force: true });
+      try { makeLink(s.dir, dest); } catch { copySkill(s.dir, dest, sourceRel); }
+    }
+  }
+  report.updated.push(`${rel(root, dest)} ← ${sourceRel}`);
+}
+
+// dest is absent: link it (junction/symlink) with a copy fallback, or copy when --no-links.
+function materializeSkill(root, s, dest, report, { dryRun, noLinks }) {
+  const sourceRel = rel(root, s.dir);
+  if (!dryRun) {
+    if (noLinks) copySkill(s.dir, dest, sourceRel);
+    else {
+      try { makeLink(s.dir, dest); } catch (e) {
+        report.warnings.push(`link failed for ${s.name} (${e.code || e.message}) — copied instead`);
+        copySkill(s.dir, dest, sourceRel);
       }
+    }
+  }
+  report.created.push(`${rel(root, dest)} → ${sourceRel}`);
+}
+
+// Remove managed skill entries (our links or copies) whose source is no longer discovered.
+function cleanupOrphanSkills(root, destRoot, managed, report, dryRun) {
+  if (!isDir(destRoot)) return;
+  for (const e of fs.readdirSync(destRoot, { withFileTypes: true })) {
+    const dest = path.join(destRoot, e.name);
+    if (managed.has(e.name)) continue;
+    const target = linkTargetOf(dest);
+    const isManagedLink = target && isManagedSkillPath(root, target);
+    const isManagedCopy = !target && e.isDirectory() && readCopyMarker(dest);
+    if (isManagedLink || isManagedCopy) {
+      if (!dryRun) fs.rmSync(dest, { recursive: true, force: true });
+      report.removed.push(rel(root, dest));
     }
   }
 }
@@ -604,22 +793,22 @@ function gitInfoDir(root) {
   }
 }
 
-function ensureExclude(root, report, dryRun) {
+function ensureExcludeBlock(root, report, dryRun, begin, end, line) {
   const infoDir = gitInfoDir(root);
   if (!infoDir) {
     report.warnings.push('not a git repository — skipped .git/info/exclude (nothing to hide from git)');
     return;
   }
   const excludeFile = path.join(infoDir, 'exclude');
-  const block = [EXCLUDE_BEGIN, '/.claude/', EXCLUDE_END].join('\n');
+  const block = [begin, line, end].join('\n');
   let current = '';
   try { current = readText(excludeFile); } catch { /* absent is fine */ }
 
-  const beginIdx = current.indexOf(EXCLUDE_BEGIN);
+  const beginIdx = current.indexOf(begin);
   let next;
   if (beginIdx !== -1) {
-    const endIdx = current.indexOf(EXCLUDE_END, beginIdx);
-    const after = endIdx !== -1 ? current.slice(endIdx + EXCLUDE_END.length) : '';
+    const endIdx = current.indexOf(end, beginIdx);
+    const after = endIdx !== -1 ? current.slice(endIdx + end.length) : '';
     next = current.slice(0, beginIdx) + block + after;
   } else {
     next = current.length && !current.endsWith('\n') ? current + '\n' + block + '\n' : current + block + '\n';
@@ -633,22 +822,37 @@ function ensureExclude(root, report, dryRun) {
   }
 }
 
-function removeExclude(root, report) {
+function removeExcludeBlock(root, report, begin, end) {
   const infoDir = gitInfoDir(root);
   if (!infoDir) return;
   const excludeFile = path.join(infoDir, 'exclude');
   if (!exists(excludeFile)) return;
   const current = readText(excludeFile);
-  const beginIdx = current.indexOf(EXCLUDE_BEGIN);
+  const beginIdx = current.indexOf(begin);
   if (beginIdx === -1) return;
-  const endIdx = current.indexOf(EXCLUDE_END, beginIdx);
-  const after = endIdx !== -1 ? current.slice(endIdx + EXCLUDE_END.length).replace(/^\r?\n/, '') : '';
+  const endIdx = current.indexOf(end, beginIdx);
+  const after = endIdx !== -1 ? current.slice(endIdx + end.length).replace(/^\r?\n/, '') : '';
   fs.writeFileSync(excludeFile, current.slice(0, beginIdx) + after, 'utf8');
   report.removed.push(rel(root, excludeFile) + ' (git exclude block)');
 }
 
+const ensureExclude = (root, report, dryRun) => ensureExcludeBlock(root, report, dryRun, EXCLUDE_BEGIN, EXCLUDE_END, '/.claude/');
+const removeExclude = (root, report) => removeExcludeBlock(root, report, EXCLUDE_BEGIN, EXCLUDE_END);
+const ensureExcludeOpenCode = (root, report, dryRun) => ensureExcludeBlock(root, report, dryRun, EXCLUDE_BEGIN_OC, EXCLUDE_END_OC, '/.opencode/');
+const removeExcludeOpenCode = (root, report) => removeExcludeBlock(root, report, EXCLUDE_BEGIN_OC, EXCLUDE_END_OC);
+
 // ---------------------------------------------------------------------------
 // context builder (what gets injected into the Claude Code session)
+
+// The "Bridged Copilot assets" list (skills / subagents / commands), shared by both context
+// builders. `labels` supplies the per-target wording. Returns [] when nothing was bridged.
+function bridgedAssetsSection(d, report, labels) {
+  const bridged = [];
+  if (d.skills.length) bridged.push(`- ${labels.skills}: ${d.skills.map((s) => s.name).join(', ')}`);
+  if (d.agents.length) bridged.push(`- ${labels.agents}: ${report.agentNames.join(', ')}`);
+  if (d.prompts.length) bridged.push(`- ${labels.commands}: ${report.commandNames.map((n) => '/' + n).join(', ')}`);
+  return bridged.length ? ['## Bridged Copilot assets', '', ...bridged, ''] : [];
+}
 
 function buildContext(root, d, report, opts) {
   if (isEmptyDiscovery(d)) return '';
@@ -705,22 +909,53 @@ function buildContext(root, d, report, opts) {
     }
   }
 
-  const bridged = [];
-  if (d.skills.length) bridged.push(`- Skills (available via the Skill tool): ${d.skills.map((s) => s.name).join(', ')}`);
-  if (d.agents.length) bridged.push(`- Subagents (available via the Agent tool): ${report.agentNames.join(', ')}`);
-  if (d.prompts.length) bridged.push(`- Slash commands (from \`.github/prompts/\`): ${report.commandNames.map((n) => '/' + n).join(', ')}`);
-  if (bridged.length) {
-    out.push('## Bridged Copilot assets');
-    out.push('');
-    out.push(...bridged);
-    out.push('');
+  const bridgedLines = bridgedAssetsSection(d, report, {
+    skills: 'Skills (available via the Skill tool)',
+    agents: 'Subagents (available via the Agent tool)',
+    commands: 'Slash commands (from `.github/prompts/`)',
+  });
+  if (bridgedLines.length) {
+    out.push(...bridgedLines);
     if (report.created.length) {
       out.push('Note: some assets were linked for the first time in this sync; ' +
-        'if a skill is not yet listed as available, it will be after the next session start.');
-      out.push('');
+        'if a skill is not yet listed as available, it will be after the next session start.', '');
     }
   }
 
+  return out.join('\n').trim() + '\n';
+}
+
+// Human-readable summary of what was bridged for OpenCode (`context --target opencode`).
+// OpenCode reads the generated files natively, so — unlike Claude Code — there is no session
+// payload to inject; this is purely informational.
+function buildContextOpenCode(root, d, report) {
+  if (isEmptyDiscovery(d)) return '';
+  const out = [
+    '# GitHub Copilot customization bridged into OpenCode (claupilot)',
+    '',
+    'The `.github/` Copilot files are the source of truth. Generated files live under ' +
+      '`.opencode/` (git-excluded) — edit the `.github/` sources, never the generated files.',
+    '',
+  ];
+  if (report.instructions.length) {
+    out.push(
+      '## Instructions (`.opencode/opencode.json` → "instructions")',
+      '',
+      'Referenced in place. OpenCode has no `applyTo` path-scoping, so these load ' +
+        'unconditionally (each file\'s frontmatter still carries its glob for you to self-scope):',
+      '',
+      ...report.instructions.map((p) => `- \`${p}\``),
+      '',
+    );
+  }
+  if (d.agentsMd) {
+    out.push('## `AGENTS.md`', '', 'Read natively by OpenCode — no bridging needed.', '');
+  }
+  out.push(...bridgedAssetsSection(d, report, {
+    skills: 'Skills (via the skill tool)',
+    agents: 'Subagents (`.opencode/agents/`)',
+    commands: 'Commands (`.opencode/commands/`)',
+  }));
   return out.join('\n').trim() + '\n';
 }
 
@@ -728,7 +963,7 @@ function buildContext(root, d, report, opts) {
 // sync / check / clean
 
 function newReport() {
-  return { created: [], updated: [], unchanged: [], removed: [], skipped: [], warnings: [], agentNames: [], commandNames: [], rules: [] };
+  return { created: [], updated: [], unchanged: [], removed: [], skipped: [], warnings: [], agentNames: [], commandNames: [], rules: [], instructions: [] };
 }
 
 function runSync(root, opts) {
@@ -754,10 +989,74 @@ function runSync(root, opts) {
   return { d, report };
 }
 
-function runClean(root) {
+// --- OpenCode target -------------------------------------------------------
+
+function readOcSidecar(dir) {
+  try { return JSON.parse(readText(path.join(dir, OC_CONFIG_SIDECAR))); } catch { return null; }
+}
+
+// Owns .opencode/opencode.json (tracked by the .claupilot.json sidecar beside it). It only sets
+// `instructions` → the .github/ Copilot files, referenced in place. Deep-merges with any user
+// opencode.json and OpenCode unions+dedupes `instructions`, so it never clobbers user settings.
+// A pre-existing, unmanaged .opencode/opencode.json is left untouched (skip + warn).
+function syncOpenCodeConfig(root, instructions, report, dryRun) {
+  const ocDir = path.join(root, '.opencode');
+  const configPath = path.join(ocDir, OC_CONFIG_FILE);
+  const sidecarPath = path.join(ocDir, OC_CONFIG_SIDECAR);
+  const relConfig = rel(root, configPath);
+  const hash = sha(JSON.stringify(instructions), TRANSLATOR_VERSION, 'opencode-config');
+  const sidecar = readOcSidecar(ocDir);
+  const configExists = exists(configPath);
+
+  if (instructions.length === 0) {
+    if (configExists && sidecar) { // ours, but nothing left to bridge → stale cleanup
+      if (!dryRun) { fs.rmSync(configPath, { force: true }); fs.rmSync(sidecarPath, { force: true }); }
+      report.removed.push(relConfig);
+    }
+    return;
+  }
+  if (configExists && !sidecar) {
+    report.skipped.push(`${relConfig} exists and is not managed by claupilot — left untouched ` +
+      '(add the .github/ instruction paths to its "instructions" yourself)');
+    return;
+  }
+  if (configExists && sidecar && sidecar.hash === hash) {
+    report.unchanged.push(relConfig);
+    return;
+  }
+  if (!dryRun) {
+    fs.mkdirSync(ocDir, { recursive: true });
+    fs.writeFileSync(configPath, JSON.stringify({ $schema: OC_SCHEMA_URL, instructions }, null, 2) + '\n', 'utf8');
+    fs.writeFileSync(sidecarPath, JSON.stringify({ managed: OC_CONFIG_FILE, hash, instructions }, null, 2) + '\n', 'utf8');
+  }
+  report[configExists ? 'updated' : 'created'].push(relConfig);
+}
+
+function runSyncOpenCode(root, opts) {
   const report = newReport();
-  for (const sub of ['agents', 'commands', 'rules']) {
-    const dir = path.join(root, '.claude', sub);
+  const d = discover(root);
+
+  const agentItems = d.agents.map((p) => translateAgentOpenCode(root, p));
+  const commandItems = d.prompts.map((p) => translateCommandOpenCode(root, p));
+  const instructions = openCodeInstructionPaths(root, d);
+  report.agentNames = agentItems.map((a) => a.name);
+  report.commandNames = commandItems.map((c) => c.name);
+  report.instructions = instructions;
+
+  if (!isEmptyDiscovery(d)) {
+    syncGenerated(root, path.join(root, '.opencode', 'agents'), agentItems, report, opts.dryRun);
+    syncGenerated(root, path.join(root, '.opencode', 'commands'), commandItems, report, opts.dryRun);
+    syncSkills(root, d.skills, report, { ...opts, skillsDestRoot: path.join(root, '.opencode', 'skills') });
+    syncOpenCodeConfig(root, instructions, report, opts.dryRun);
+    ensureExcludeOpenCode(root, report, opts.dryRun);
+  }
+
+  return { d, report };
+}
+
+function cleanGeneratedDirs(root, baseDir, subs, report) {
+  for (const sub of subs) {
+    const dir = path.join(baseDir, sub);
     if (!isDir(dir)) continue;
     for (const f of walkFiles(dir).filter((x) => x.endsWith('.md'))) {
       const abs = path.join(dir, f);
@@ -769,21 +1068,50 @@ function runClean(root) {
     }
     if (isDir(dir) && fs.readdirSync(dir).length === 0) fs.rmdirSync(dir);
   }
-  const skillsDir = path.join(root, '.claude', 'skills');
-  if (isDir(skillsDir)) {
-    for (const e of fs.readdirSync(skillsDir)) {
-      const dest = path.join(skillsDir, e);
-      const target = linkTargetOf(dest);
-      if ((target && isManagedSkillPath(root, target)) || (!target && isDir(dest) && readCopyMarker(dest))) {
-        fs.rmSync(dest, { recursive: true, force: true });
-        report.removed.push(rel(root, dest));
-      }
+}
+
+function cleanManagedSkills(root, skillsDir, report) {
+  if (!isDir(skillsDir)) return;
+  for (const e of fs.readdirSync(skillsDir)) {
+    const dest = path.join(skillsDir, e);
+    const target = linkTargetOf(dest);
+    if ((target && isManagedSkillPath(root, target)) || (!target && isDir(dest) && readCopyMarker(dest))) {
+      fs.rmSync(dest, { recursive: true, force: true });
+      report.removed.push(rel(root, dest));
     }
-    if (fs.readdirSync(skillsDir).length === 0) fs.rmdirSync(skillsDir);
   }
+  if (fs.readdirSync(skillsDir).length === 0) fs.rmdirSync(skillsDir);
+}
+
+function runCleanClaude(root, report) {
   const claudeDir = path.join(root, '.claude');
+  cleanGeneratedDirs(root, claudeDir, ['agents', 'commands', 'rules'], report);
+  cleanManagedSkills(root, path.join(claudeDir, 'skills'), report);
   if (isDir(claudeDir) && fs.readdirSync(claudeDir).length === 0) fs.rmdirSync(claudeDir);
   removeExclude(root, report);
+}
+
+function runCleanOpenCode(root, report) {
+  const ocDir = path.join(root, '.opencode');
+  cleanGeneratedDirs(root, ocDir, ['agents', 'commands'], report);
+  cleanManagedSkills(root, path.join(ocDir, 'skills'), report);
+  const configPath = path.join(ocDir, OC_CONFIG_FILE);
+  if (exists(configPath) && readOcSidecar(ocDir)) {
+    fs.rmSync(configPath, { force: true });
+    fs.rmSync(path.join(ocDir, OC_CONFIG_SIDECAR), { force: true });
+    report.removed.push(rel(root, configPath));
+  }
+  // .opencode/ may still hold OpenCode's own install artifacts (node_modules, package.json,
+  // bun.lock, .gitignore) — those are OpenCode's, gitignored by its own .gitignore, so we only
+  // remove the dir if nothing remains.
+  if (isDir(ocDir) && fs.readdirSync(ocDir).length === 0) fs.rmdirSync(ocDir);
+  removeExcludeOpenCode(root, report);
+}
+
+function runClean(root, targets) {
+  const report = newReport();
+  if (targets.includes('claude')) runCleanClaude(root, report);
+  if (targets.includes('opencode')) runCleanOpenCode(root, report);
   return report;
 }
 
@@ -791,7 +1119,7 @@ function runClean(root) {
 // CLI
 
 function parseArgs(argv) {
-  const args = { cmd: 'sync', hook: false, dryRun: false, verbose: false, project: null, noLinks: false };
+  const args = { cmd: 'sync', hook: false, dryRun: false, verbose: false, project: null, noLinks: false, target: null };
   const rest = [...argv];
   while (rest.length) {
     const a = rest.shift();
@@ -802,12 +1130,22 @@ function parseArgs(argv) {
       case '--verbose': case '-v': args.verbose = true; break;
       case '--no-links': args.noLinks = true; break;
       case '--project': args.project = rest.shift(); break;
+      case '--target': args.target = (rest.shift() || '').toLowerCase(); break;
       case '--help': case '-h': args.cmd = 'help'; break;
       default:
-        if (!a.startsWith('-') && !args.projectPositional) args.projectPositional = a;
+        if (a.startsWith('--target=')) args.target = a.slice('--target='.length).toLowerCase();
+        else if (!a.startsWith('-') && !args.projectPositional) args.projectPositional = a;
     }
   }
   return args;
+}
+
+// claude (default) | opencode | both → ordered target list; null on an invalid value.
+function resolveTargets(target) {
+  const t = target || process.env.CLAUPILOT_TARGET?.toLowerCase() || 'claude';
+  if (t === 'both') return ['claude', 'opencode'];
+  if (TARGETS.has(t)) return [t];
+  return null;
 }
 
 async function readStdinJson() {
@@ -835,21 +1173,24 @@ function printReport(report, verbose) {
   }
 }
 
-const HELP = `claupilot — GitHub Copilot customization bridge for Claude Code
+const HELP = `claupilot — GitHub Copilot customization bridge for Claude Code and OpenCode
 
 Usage: claupilot [command] [options]
 
 Commands:
   sync       (default) bridge .github/{copilot-instructions.md,instructions,prompts,agents,skills}
-             and AGENTS.md into the local, git-excluded .claude/ directory
-             (instructions become path-scoped rules under .claude/rules/)
+             and AGENTS.md into the chosen tool's local, git-excluded directory
   check      dry-run: show what sync would change
-  clean      remove everything claupilot created (.claude entries + git exclude block)
-  context    print the session context that would be injected (debugging)
+  clean      remove everything claupilot created (generated files + git exclude block)
+  context    print what would be bridged/injected (debugging)
 
 Options:
-  --hook           SessionStart hook mode: reads hook JSON on stdin, emits
-                   {"hookSpecificOutput":{...,"additionalContext":"..."}} on stdout
+  --target <t>     claude (default) | opencode | both
+                     claude   → .claude/{agents,commands,rules,skills} + SessionStart context
+                     opencode → .opencode/{agents,commands,skills} + opencode.json "instructions"
+  --hook           hook mode. For claude: reads hook JSON on stdin, emits a SessionStart
+                   {"hookSpecificOutput":{...,"additionalContext":"..."}} on stdout.
+                   For opencode: emits {"instructions":[...]} for the OpenCode plugin to merge.
   --project <dir>  project root (default: $CLAUDE_PROJECT_DIR, hook cwd, or cwd)
   --no-links       copy skills instead of symlinking/junctioning
   --verbose, -v    list every file touched
@@ -858,12 +1199,59 @@ Options:
 Environment:
   CLAUPILOT_DISABLE=1        do nothing (hook becomes a no-op)
   CLAUPILOT_NO_LINKS=1       same as --no-links
+  CLAUPILOT_TARGET=<t>       default target when --target is omitted
 `;
+
+// hook mode never breaks the session: warnings → stderr, one payload → stdout. The payload shape
+// follows the primary target (claude → SessionStart additionalContext; opencode → { instructions }
+// for the plugin's config hook).
+function writeHookPayload(root, runs, opts) {
+  for (const run of runs) for (const w of run.report.warnings) console.error(`claupilot: ${w}`);
+  const primary = runs.find((r) => r.target === 'claude') || runs[0];
+  if (primary.target === 'claude') {
+    const context = buildContext(root, primary.d, primary.report, opts);
+    if (context) {
+      process.stdout.write(JSON.stringify({
+        hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context },
+      }));
+    }
+  } else if (primary.report.instructions.length) {
+    process.stdout.write(JSON.stringify({ instructions: primary.report.instructions }));
+  }
+}
+
+function writeContextPreview(root, runs, opts) {
+  const parts = runs
+    .map((run) => (run.target === 'opencode'
+      ? buildContextOpenCode(root, run.d, run.report)
+      : buildContext(root, run.d, run.report, opts)))
+    .filter(Boolean);
+  process.stdout.write(parts.join('\n') || '(nothing to inject — no Copilot customization found)\n');
+}
+
+function printRuns(runs, root, cmd, verbose) {
+  const multi = runs.length > 1;
+  for (const run of runs) {
+    const tag = multi ? ` [${run.target}]` : '';
+    console.log(`claupilot ${cmd}${tag} — ${root}`);
+    if (isEmptyDiscovery(run.d)) {
+      console.log('  no GitHub Copilot customization found (.github/copilot-instructions.md, instructions/, prompts/, agents/, skills/, AGENTS.md)');
+      continue;
+    }
+    printReport(run.report, verbose);
+  }
+}
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.cmd === 'help') { console.log(HELP); return; }
   if (process.env.CLAUPILOT_DISABLE === '1') { process.exit(0); }
+
+  const targets = resolveTargets(args.target);
+  if (!targets) {
+    console.error(`claupilot: unknown --target "${args.target}" (use claude, opencode or both)`);
+    process.exit(args.hook ? 0 : 1);
+  }
 
   const stdinJson = args.hook ? await readStdinJson() : {};
   const root = path.resolve(
@@ -877,37 +1265,18 @@ async function main() {
   };
 
   if (args.cmd === 'clean') {
-    const report = runClean(root);
-    console.log(`claupilot clean — ${root}`);
+    const report = runClean(root, targets);
+    console.log(`claupilot clean [${targets.join(', ')}] — ${root}`);
     printReport(report, true);
     return;
   }
 
-  const { d, report } = runSync(root, opts);
+  const syncFor = (t) => (t === 'opencode' ? runSyncOpenCode(root, opts) : runSync(root, opts));
+  const runs = targets.map((t) => ({ target: t, ...syncFor(t) }));
 
-  if (args.hook) {
-    // never break session start: warnings go to stderr, context (if any) to stdout
-    for (const w of report.warnings) console.error(`claupilot: ${w}`);
-    const context = buildContext(root, d, report, opts);
-    if (context) {
-      process.stdout.write(JSON.stringify({
-        hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context },
-      }));
-    }
-    return;
-  }
-
-  if (args.cmd === 'context') {
-    process.stdout.write(buildContext(root, d, report, opts) || '(nothing to inject — no Copilot customization found)\n');
-    return;
-  }
-
-  console.log(`claupilot ${args.cmd} — ${root}`);
-  if (isEmptyDiscovery(d)) {
-    console.log('  no GitHub Copilot customization found (.github/copilot-instructions.md, instructions/, prompts/, agents/, skills/, AGENTS.md)');
-    return;
-  }
-  printReport(report, args.verbose);
+  if (args.hook) { writeHookPayload(root, runs, opts); return; }
+  if (args.cmd === 'context') { writeContextPreview(root, runs, opts); return; }
+  printRuns(runs, root, args.cmd, args.verbose);
 }
 
 main().catch((e) => {
