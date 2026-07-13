@@ -684,71 +684,82 @@ function syncSkills(root, skills, report, { dryRun, noLinks, skillsDestRoot }) {
   const destRoot = skillsDestRoot || path.join(root, '.claude', 'skills');
   const managed = new Set(skills.map((s) => s.name));
   if (skills.length && !dryRun) fs.mkdirSync(destRoot, { recursive: true });
+  for (const s of skills) syncOneSkill(root, s, path.join(destRoot, s.name), report, { dryRun, noLinks });
+  cleanupOrphanSkills(root, destRoot, managed, report, dryRun);
+}
 
-  for (const s of skills) {
-    const dest = path.join(destRoot, s.name);
-    const sourceRel = rel(root, s.dir);
-    const target = linkTargetOf(dest);
+// Reconcile one skill's dest against its source: a link, an existing managed copy, or absent.
+function syncOneSkill(root, s, dest, report, opts) {
+  const target = linkTargetOf(dest);
+  if (target) return reconcileSkillLink(root, s, dest, target, report, opts.dryRun);
+  if (exists(dest)) return reconcileSkillCopy(root, s, dest, report, opts);
+  return materializeSkill(root, s, dest, report, opts);
+}
 
-    if (target) {
-      if (path.resolve(target) === path.resolve(s.dir)) {
-        report.unchanged.push(`${rel(root, dest)} → ${sourceRel}`);
-      } else if (isManagedSkillPath(root, target)) {
-        if (!dryRun) { fs.rmSync(dest, { recursive: true, force: true }); makeLink(s.dir, dest); }
-        report.updated.push(`${rel(root, dest)} → ${sourceRel}`);
-      } else {
-        report.skipped.push(`${rel(root, dest)} is a link not managed by claupilot — left untouched`);
-      }
-      continue;
-    }
-
-    if (exists(dest)) {
-      const cm = readCopyMarker(dest);
-      if (!cm) {
-        report.skipped.push(`${rel(root, dest)} exists and is not managed by claupilot — left untouched`);
-        continue;
-      }
-      const srcHash = hashDir(s.dir);
-      if (cm.hash === srcHash && noLinks) {
-        report.unchanged.push(rel(root, dest));
-        continue;
-      }
-      if (!dryRun) {
-        if (noLinks) copySkill(s.dir, dest, sourceRel);
-        else {
-          fs.rmSync(dest, { recursive: true, force: true });
-          try { makeLink(s.dir, dest); } catch { copySkill(s.dir, dest, sourceRel); }
-        }
-      }
-      report.updated.push(`${rel(root, dest)} ← ${sourceRel}`);
-      continue;
-    }
-
-    if (!dryRun) {
-      if (noLinks) copySkill(s.dir, dest, sourceRel);
-      else {
-        try { makeLink(s.dir, dest); } catch (e) {
-          report.warnings.push(`link failed for ${s.name} (${e.code || e.message}) — copied instead`);
-          copySkill(s.dir, dest, sourceRel);
-        }
-      }
-    }
-    report.created.push(`${rel(root, dest)} → ${sourceRel}`);
+// dest is a symlink/junction: keep it if it already points at the source, re-point it if it's one
+// of ours (into .github/skills or .agents/skills), otherwise leave the user's link untouched.
+function reconcileSkillLink(root, s, dest, target, report, dryRun) {
+  const sourceRel = rel(root, s.dir);
+  if (path.resolve(target) === path.resolve(s.dir)) {
+    report.unchanged.push(`${rel(root, dest)} → ${sourceRel}`);
+  } else if (isManagedSkillPath(root, target)) {
+    if (!dryRun) { fs.rmSync(dest, { recursive: true, force: true }); makeLink(s.dir, dest); }
+    report.updated.push(`${rel(root, dest)} → ${sourceRel}`);
+  } else {
+    report.skipped.push(`${rel(root, dest)} is a link not managed by claupilot — left untouched`);
   }
+}
 
-  // orphans
-  if (isDir(destRoot)) {
-    for (const e of fs.readdirSync(destRoot, { withFileTypes: true })) {
-      const dest = path.join(destRoot, e.name);
-      if (managed.has(e.name)) continue;
-      const target = linkTargetOf(dest);
-      const isManagedLink = target && isManagedSkillPath(root, target);
-      const isManagedCopy = !target && e.isDirectory() && readCopyMarker(dest);
-      if (isManagedLink || isManagedCopy) {
-        // managed entry whose source is no longer discovered → stale, remove
-        if (!dryRun) fs.rmSync(dest, { recursive: true, force: true });
-        report.removed.push(rel(root, dest));
+// dest is a real directory: refresh it only if it is a claupilot copy (marker present) whose source
+// changed; an unmanaged directory is left alone.
+function reconcileSkillCopy(root, s, dest, report, { dryRun, noLinks }) {
+  const sourceRel = rel(root, s.dir);
+  const cm = readCopyMarker(dest);
+  if (!cm) {
+    report.skipped.push(`${rel(root, dest)} exists and is not managed by claupilot — left untouched`);
+    return;
+  }
+  if (cm.hash === hashDir(s.dir) && noLinks) {
+    report.unchanged.push(rel(root, dest));
+    return;
+  }
+  if (!dryRun) {
+    if (noLinks) copySkill(s.dir, dest, sourceRel);
+    else {
+      fs.rmSync(dest, { recursive: true, force: true });
+      try { makeLink(s.dir, dest); } catch { copySkill(s.dir, dest, sourceRel); }
+    }
+  }
+  report.updated.push(`${rel(root, dest)} ← ${sourceRel}`);
+}
+
+// dest is absent: link it (junction/symlink) with a copy fallback, or copy when --no-links.
+function materializeSkill(root, s, dest, report, { dryRun, noLinks }) {
+  const sourceRel = rel(root, s.dir);
+  if (!dryRun) {
+    if (noLinks) copySkill(s.dir, dest, sourceRel);
+    else {
+      try { makeLink(s.dir, dest); } catch (e) {
+        report.warnings.push(`link failed for ${s.name} (${e.code || e.message}) — copied instead`);
+        copySkill(s.dir, dest, sourceRel);
       }
+    }
+  }
+  report.created.push(`${rel(root, dest)} → ${sourceRel}`);
+}
+
+// Remove managed skill entries (our links or copies) whose source is no longer discovered.
+function cleanupOrphanSkills(root, destRoot, managed, report, dryRun) {
+  if (!isDir(destRoot)) return;
+  for (const e of fs.readdirSync(destRoot, { withFileTypes: true })) {
+    const dest = path.join(destRoot, e.name);
+    if (managed.has(e.name)) continue;
+    const target = linkTargetOf(dest);
+    const isManagedLink = target && isManagedSkillPath(root, target);
+    const isManagedCopy = !target && e.isDirectory() && readCopyMarker(dest);
+    if (isManagedLink || isManagedCopy) {
+      if (!dryRun) fs.rmSync(dest, { recursive: true, force: true });
+      report.removed.push(rel(root, dest));
     }
   }
 }
