@@ -38,7 +38,7 @@ export const claupilot = async ({ $, directory, worktree }) => {
       const res = await $`npx --yes @slipalison/claupilot sync --target opencode --hook --project ${root}`
         .quiet()
         .nothrow();
-      const stdout = (res && res.stdout ? res.stdout.toString() : '').trim();
+      const stdout = (res?.stdout?.toString() ?? '').trim();
       if (stdout) injected = JSON.parse(stdout);
     } catch {
       // never break the session — the on-disk .opencode/opencode.json (if the CLI wrote it)

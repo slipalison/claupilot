@@ -350,21 +350,15 @@ function translateAgent(root, srcPath) {
 const INPUT_VAR_RE = /\$\{input(?::([A-Za-z0-9_-]+))?(?::[^}]*)?\}/g;
 const SELECTION_VAR_RE = /\$\{(?:selection|selectedText)\}/g;
 
-function translatePrompt(root, srcPath) {
-  const raw = readText(srcPath);
-  const { attrs, body } = splitFrontmatter(raw);
-  const sourceRel = rel(root, srcPath);
-  const base = path.basename(srcPath).replace(/\.prompt\.md$/i, '').replace(/\.md$/i, '');
-  const name = sanitizeName(attrs.name || base);
-  const description = attrs.description || `Prompt "${name}" (bridged from ${sourceRel})`;
-  const model = mapModel(attrs.model);
-  // "agent:" replaced legacy "mode:"; built-in values (ask/edit/agent/plan) have no
-  // Claude equivalent, but a custom agent name maps to the bridged subagent
+// Shared prompt translation for Claude commands and OpenCode commands: resolve the target agent
+// (a custom Copilot agent name — built-in ask/edit/agent/plan modes have no equivalent) and rewrite
+// ${input:*} → $ARGUMENTS (single var) or $1..$N (multiple, by first appearance) plus ${selection},
+// the vocabulary both Claude Code and OpenCode understand.
+function translatePromptBody(attrs, body) {
   const agentAttr = attrs.agent || attrs.mode;
   const customAgent = agentAttr && !['ask', 'edit', 'agent', 'plan'].includes(String(agentAttr).toLowerCase())
     ? sanitizeName(agentAttr) : null;
 
-  // ${input:x} → $ARGUMENTS (single var) or $1..$N (multiple vars, by first appearance)
   const varOrder = [];
   for (const m of body.matchAll(INPUT_VAR_RE)) {
     const v = m[1] || 'input';
@@ -377,6 +371,18 @@ function translatePrompt(root, srcPath) {
     newBody = newBody.replace(INPUT_VAR_RE, (_, v) => `$${varOrder.indexOf(v || 'input') + 1}`);
   }
   newBody = newBody.replace(SELECTION_VAR_RE, 'the code the user is referring to (ask if unclear)');
+  return { customAgent, varOrder, newBody };
+}
+
+function translatePrompt(root, srcPath) {
+  const raw = readText(srcPath);
+  const { attrs, body } = splitFrontmatter(raw);
+  const sourceRel = rel(root, srcPath);
+  const base = path.basename(srcPath).replace(/\.prompt\.md$/i, '').replace(/\.md$/i, '');
+  const name = sanitizeName(attrs.name || base);
+  const description = attrs.description || `Prompt "${name}" (bridged from ${sourceRel})`;
+  const model = mapModel(attrs.model);
+  const { customAgent, varOrder, newBody } = translatePromptBody(attrs, body);
 
   const fm = [`description: ${yamlQuote(description)}`];
   const hint = attrs['argument-hint'] || (varOrder.length ? varOrder.map((v) => `<${v}>`).join(' ') : null);
@@ -480,22 +486,7 @@ function translateCommandOpenCode(root, srcPath) {
   const name = sanitizeName(attrs.name || base);
   const description = attrs.description || `Prompt "${name}" (bridged from ${sourceRel})`;
   const model = mapModelOpenCode(attrs.model);
-  const agentAttr = attrs.agent || attrs.mode;
-  const customAgent = agentAttr && !['ask', 'edit', 'agent', 'plan'].includes(String(agentAttr).toLowerCase())
-    ? sanitizeName(agentAttr) : null;
-
-  const varOrder = [];
-  for (const m of body.matchAll(INPUT_VAR_RE)) {
-    const v = m[1] || 'input';
-    if (!varOrder.includes(v)) varOrder.push(v);
-  }
-  let newBody = body;
-  if (varOrder.length === 1) {
-    newBody = newBody.replace(INPUT_VAR_RE, '$ARGUMENTS');
-  } else if (varOrder.length > 1) {
-    newBody = newBody.replace(INPUT_VAR_RE, (_, v) => `$${varOrder.indexOf(v || 'input') + 1}`);
-  }
-  newBody = newBody.replace(SELECTION_VAR_RE, 'the code the user is referring to (ask if unclear)');
+  const { customAgent, newBody } = translatePromptBody(attrs, body);
 
   const fm = [`description: ${yamlQuote(description)}`];
   if (model) fm.push(`model: ${model}`);
@@ -842,6 +833,16 @@ const removeExcludeOpenCode = (root, report) => removeExcludeBlock(root, report,
 // ---------------------------------------------------------------------------
 // context builder (what gets injected into the Claude Code session)
 
+// The "Bridged Copilot assets" list (skills / subagents / commands), shared by both context
+// builders. `labels` supplies the per-target wording. Returns [] when nothing was bridged.
+function bridgedAssetsSection(d, report, labels) {
+  const bridged = [];
+  if (d.skills.length) bridged.push(`- ${labels.skills}: ${d.skills.map((s) => s.name).join(', ')}`);
+  if (d.agents.length) bridged.push(`- ${labels.agents}: ${report.agentNames.join(', ')}`);
+  if (d.prompts.length) bridged.push(`- ${labels.commands}: ${report.commandNames.map((n) => '/' + n).join(', ')}`);
+  return bridged.length ? ['## Bridged Copilot assets', '', ...bridged, ''] : [];
+}
+
 function buildContext(root, d, report, opts) {
   if (isEmptyDiscovery(d)) return '';
   const bigLimit = opts.bigInlineLimit;
@@ -897,19 +898,16 @@ function buildContext(root, d, report, opts) {
     }
   }
 
-  const bridged = [];
-  if (d.skills.length) bridged.push(`- Skills (available via the Skill tool): ${d.skills.map((s) => s.name).join(', ')}`);
-  if (d.agents.length) bridged.push(`- Subagents (available via the Agent tool): ${report.agentNames.join(', ')}`);
-  if (d.prompts.length) bridged.push(`- Slash commands (from \`.github/prompts/\`): ${report.commandNames.map((n) => '/' + n).join(', ')}`);
-  if (bridged.length) {
-    out.push('## Bridged Copilot assets');
-    out.push('');
-    out.push(...bridged);
-    out.push('');
+  const bridgedLines = bridgedAssetsSection(d, report, {
+    skills: 'Skills (available via the Skill tool)',
+    agents: 'Subagents (available via the Agent tool)',
+    commands: 'Slash commands (from `.github/prompts/`)',
+  });
+  if (bridgedLines.length) {
+    out.push(...bridgedLines);
     if (report.created.length) {
       out.push('Note: some assets were linked for the first time in this sync; ' +
-        'if a skill is not yet listed as available, it will be after the next session start.');
-      out.push('');
+        'if a skill is not yet listed as available, it will be after the next session start.', '');
     }
   }
 
@@ -921,40 +919,32 @@ function buildContext(root, d, report, opts) {
 // payload to inject; this is purely informational.
 function buildContextOpenCode(root, d, report) {
   if (isEmptyDiscovery(d)) return '';
-  const out = [];
-  out.push('# GitHub Copilot customization bridged into OpenCode (claupilot)');
-  out.push('');
-  out.push('The `.github/` Copilot files are the source of truth. Generated files live under ' +
-    '`.opencode/` (git-excluded) — edit the `.github/` sources, never the generated files.');
-  out.push('');
-
+  const out = [
+    '# GitHub Copilot customization bridged into OpenCode (claupilot)',
+    '',
+    'The `.github/` Copilot files are the source of truth. Generated files live under ' +
+      '`.opencode/` (git-excluded) — edit the `.github/` sources, never the generated files.',
+    '',
+  ];
   if (report.instructions.length) {
-    out.push('## Instructions (`.opencode/opencode.json` → "instructions")');
-    out.push('');
-    out.push('Referenced in place. OpenCode has no `applyTo` path-scoping, so these load ' +
-      'unconditionally (each file\'s frontmatter still carries its glob for you to self-scope):');
-    out.push('');
-    for (const p of report.instructions) out.push(`- \`${p}\``);
-    out.push('');
+    out.push(
+      '## Instructions (`.opencode/opencode.json` → "instructions")',
+      '',
+      'Referenced in place. OpenCode has no `applyTo` path-scoping, so these load ' +
+        'unconditionally (each file\'s frontmatter still carries its glob for you to self-scope):',
+      '',
+      ...report.instructions.map((p) => `- \`${p}\``),
+      '',
+    );
   }
   if (d.agentsMd) {
-    out.push('## `AGENTS.md`');
-    out.push('');
-    out.push('Read natively by OpenCode — no bridging needed.');
-    out.push('');
+    out.push('## `AGENTS.md`', '', 'Read natively by OpenCode — no bridging needed.', '');
   }
-
-  const bridged = [];
-  if (d.skills.length) bridged.push(`- Skills (via the skill tool): ${d.skills.map((s) => s.name).join(', ')}`);
-  if (d.agents.length) bridged.push(`- Subagents (\`.opencode/agents/\`): ${report.agentNames.join(', ')}`);
-  if (d.prompts.length) bridged.push(`- Commands (\`.opencode/commands/\`): ${report.commandNames.map((n) => '/' + n).join(', ')}`);
-  if (bridged.length) {
-    out.push('## Bridged Copilot assets');
-    out.push('');
-    out.push(...bridged);
-    out.push('');
-  }
-
+  out.push(...bridgedAssetsSection(d, report, {
+    skills: 'Skills (via the skill tool)',
+    agents: 'Subagents (`.opencode/agents/`)',
+    commands: 'Commands (`.opencode/commands/`)',
+  }));
   return out.join('\n').trim() + '\n';
 }
 
@@ -1201,6 +1191,46 @@ Environment:
   CLAUPILOT_TARGET=<t>       default target when --target is omitted
 `;
 
+// hook mode never breaks the session: warnings → stderr, one payload → stdout. The payload shape
+// follows the primary target (claude → SessionStart additionalContext; opencode → { instructions }
+// for the plugin's config hook).
+function writeHookPayload(root, runs, opts) {
+  for (const run of runs) for (const w of run.report.warnings) console.error(`claupilot: ${w}`);
+  const primary = runs.find((r) => r.target === 'claude') || runs[0];
+  if (primary.target === 'claude') {
+    const context = buildContext(root, primary.d, primary.report, opts);
+    if (context) {
+      process.stdout.write(JSON.stringify({
+        hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context },
+      }));
+    }
+  } else if (primary.report.instructions.length) {
+    process.stdout.write(JSON.stringify({ instructions: primary.report.instructions }));
+  }
+}
+
+function writeContextPreview(root, runs, opts) {
+  const parts = runs
+    .map((run) => (run.target === 'opencode'
+      ? buildContextOpenCode(root, run.d, run.report)
+      : buildContext(root, run.d, run.report, opts)))
+    .filter(Boolean);
+  process.stdout.write(parts.join('\n') || '(nothing to inject — no Copilot customization found)\n');
+}
+
+function printRuns(runs, root, cmd, verbose) {
+  const multi = runs.length > 1;
+  for (const run of runs) {
+    const tag = multi ? ` [${run.target}]` : '';
+    console.log(`claupilot ${cmd}${tag} — ${root}`);
+    if (isEmptyDiscovery(run.d)) {
+      console.log('  no GitHub Copilot customization found (.github/copilot-instructions.md, instructions/, prompts/, agents/, skills/, AGENTS.md)');
+      continue;
+    }
+    printReport(run.report, verbose);
+  }
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.cmd === 'help') { console.log(HELP); return; }
@@ -1233,44 +1263,9 @@ async function main() {
   const syncFor = (t) => (t === 'opencode' ? runSyncOpenCode(root, opts) : runSync(root, opts));
   const runs = targets.map((t) => ({ target: t, ...syncFor(t) }));
 
-  if (args.hook) {
-    // hook mode never breaks the session: warnings → stderr, one payload → stdout.
-    // The payload shape follows the primary target (claude → SessionStart additionalContext;
-    // opencode → { instructions } for the plugin's config hook).
-    for (const run of runs) for (const w of run.report.warnings) console.error(`claupilot: ${w}`);
-    const primary = runs.find((r) => r.target === 'claude') || runs[0];
-    if (primary.target === 'claude') {
-      const context = buildContext(root, primary.d, primary.report, opts);
-      if (context) {
-        process.stdout.write(JSON.stringify({
-          hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context },
-        }));
-      }
-    } else if (primary.report.instructions.length) {
-      process.stdout.write(JSON.stringify({ instructions: primary.report.instructions }));
-    }
-    return;
-  }
-
-  if (args.cmd === 'context') {
-    const parts = runs
-      .map((run) => (run.target === 'opencode'
-        ? buildContextOpenCode(root, run.d, run.report)
-        : buildContext(root, run.d, run.report, opts)))
-      .filter(Boolean);
-    process.stdout.write(parts.join('\n') || '(nothing to inject — no Copilot customization found)\n');
-    return;
-  }
-
-  const multi = runs.length > 1;
-  for (const run of runs) {
-    console.log(`claupilot ${args.cmd}${multi ? ` [${run.target}]` : ''} — ${root}`);
-    if (isEmptyDiscovery(run.d)) {
-      console.log('  no GitHub Copilot customization found (.github/copilot-instructions.md, instructions/, prompts/, agents/, skills/, AGENTS.md)');
-      continue;
-    }
-    printReport(run.report, args.verbose);
-  }
+  if (args.hook) { writeHookPayload(root, runs, opts); return; }
+  if (args.cmd === 'context') { writeContextPreview(root, runs, opts); return; }
+  printRuns(runs, root, args.cmd, args.verbose);
 }
 
 main().catch((e) => {
